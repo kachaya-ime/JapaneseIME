@@ -1,8 +1,5 @@
 package io.github.kachaya.ime
 
-import android.content.Context
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
@@ -12,6 +9,7 @@ import java.nio.charset.StandardCharsets
 
 /**
  * アセットフォルダからのデータ読み込みを担当するユーティリティクラスです。
+ * Pure Kotlin / JVM 互換 (Android 依存なし)
  */
 object AssetLoader {
 
@@ -23,12 +21,15 @@ object AssetLoader {
      * @return ファイルの内容。エラーが発生した場合は null。
      */
     @JvmStatic
-    fun loadAssetString(context: Context?, fileName: String): String? {
+    fun loadAssetString(context: Any?, fileName: String): String? {
         var inputStream: InputStream? = null
         if (context != null) {
             try {
-                inputStream = context.assets.open(fileName)
-            } catch (_: Exception) {
+                val assets = context.javaClass.getMethod("getAssets").invoke(context)
+                if (assets != null) {
+                    inputStream = assets.javaClass.getMethod("open", String::class.java).invoke(assets, fileName) as? InputStream
+                }
+            } catch (_: Throwable) {
             }
         }
         if (inputStream == null) {
@@ -50,53 +51,20 @@ object AssetLoader {
                 }
             }
         }
-        val stream = inputStream ?: return null
-
-        return try {
-            BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
-                val sb = StringBuilder()
+        if (inputStream == null) {
+            return null
+        }
+        val sb = StringBuilder()
+        try {
+            BufferedReader(InputStreamReader(inputStream, StandardCharsets.UTF_8)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
                     sb.append(line).append("\n")
                 }
-                sb.toString()
             }
         } catch (_: Exception) {
-            null
+            return null
         }
-    }
-
-    /**
-     * 指定されたアセットファイルを読み込み、JSONArray としてパースします。
-     *
-     * @param context コンテキスト
-     * @param fileName アセット内のファイル名
-     * @return パースされた JSONArray。エラーまたはファイル不在時は null。
-     */
-    @JvmStatic
-    fun loadJsonArray(context: Context?, fileName: String): JSONArray? {
-        return try {
-            val json = loadAssetString(context, fileName)
-            if (json != null) JSONArray(json) else null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    /**
-     * 指定されたアセットファイルを読み込み、JSONObject としてパースします。
-     *
-     * @param context コンテキスト
-     * @param fileName アセット内のファイル名
-     * @return パースされた JSONObject。エラーまたはファイル不在時は null。
-     */
-    @JvmStatic
-    fun loadJsonObject(context: Context?, fileName: String): JSONObject? {
-        return try {
-            val json = loadAssetString(context, fileName)
-            if (json != null) JSONObject(json) else null
-        } catch (_: Exception) {
-            null
-        }
+        return sb.toString()
     }
 }

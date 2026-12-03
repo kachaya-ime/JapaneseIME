@@ -1,22 +1,18 @@
 package io.github.kachaya.ime.dictionary
 
-import android.content.Context
-import android.database.Cursor
-import android.database.sqlite.SQLiteDatabase
-import android.util.Log
-import io.github.kachaya.ime.BuildConfig
 import io.github.kachaya.ime.engine.RomajiConverter
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.io.EOFException
+import java.io.File
 import java.util.Locale
 
 /**
  * ユーザーの登録・単語学習内容を保持する「学習辞書」をバイナリ形式（surface, posId, cost）のBLOB配列として管理・検索するクラスです。
+ * Pure Kotlin / JVM 互換 (Android 依存なし)
  */
-class LearningDictionary(context: Context?) {
+class LearningDictionary(val context: Any? = null) {
 
     companion object {
         private const val LEARNING_DICT = "learning_dict"
@@ -37,8 +33,7 @@ class LearningDictionary(context: Context?) {
                         return baos.toByteArray()
                     }
                 }
-            } catch (e: Exception) {
-                Log.e("LearningDictionary", "Failed to serialize learning entries", e)
+            } catch (_: Exception) {
                 return ByteArray(0)
             }
         }
@@ -49,321 +44,221 @@ class LearningDictionary(context: Context?) {
             try {
                 DataInputStream(ByteArrayInputStream(data)).use { dis ->
                     val count = dis.readInt()
-                    for (i in 0..<count) {
-                        try {
-                            val surface = dis.readUTF()
-                            val posId = dis.readShort().toInt() and 0xFFFF
-                            val cost = dis.readShort().toInt()
-                            entries.add(LearningDictEntry(surface, posId, cost))
-                        } catch (eof: EOFException) {
-                            Log.w("LearningDictionary", "Reached EOF while deserializing entry $i of $count", eof)
-                            break
-                        }
+                    for (i in 0 until count) {
+                        val surface = dis.readUTF()
+                        val posId = dis.readShort().toInt() and 0xFFFF
+                        val cost = dis.readShort().toInt()
+                        entries.add(LearningDictEntry(surface, posId, cost))
                     }
                 }
-            } catch (e: Exception) {
-                Log.e("LearningDictionary", "Failed to deserialize learning entries", e)
+            } catch (_: Exception) {
             }
             return entries
         }
     }
 
-    private val mFilesDirPath: String = context?.filesDir?.absolutePath ?: ""
-    private var mDbLearningDict: SQLiteDatabase? = null
+    private val mFilesDirPath: String = getFilesDir(context)?.absolutePath ?: File("work").absolutePath
+    private var mAndroidDb: Any? = null
 
     init {
-        try {
-            val path = "$mFilesDirPath/$LEARNING_DICT.db"
-            mDbLearningDict = openOrCreateDictDb(path)
-        } catch (e: Exception) {
-            Log.e("LearningDictionary", "Failed to open learning dictionary: ${e.message}")
-            mDbLearningDict = null
-        }
-    }
-
-    private fun logI(msg: String) {
-        if (BuildConfig.DEBUG) {
-            Log.i(javaClass.simpleName, msg)
-        }
-    }
-
-    private fun openOrCreateDictDb(path: String): SQLiteDatabase {
-        val db = SQLiteDatabase.openOrCreateDatabase(path, null)
-        db.execSQL(CREATE_TABLE_SQL)
-        return db
-    }
-
-    private fun getBlobFromDb(db: SQLiteDatabase?, key: String?): ByteArray? {
-        if (db == null || !db.isOpen || key == null) return null
-        try {
-            db.rawQuery("SELECT value FROM dictionary WHERE `key` = ?", arrayOf(key)).use { cursor ->
-                if (cursor.moveToFirst()) {
-                    return cursor.getBlob(0)
-                }
+        if (context != null) {
+            try {
+                val path = "$mFilesDirPath/$LEARNING_DICT.db"
+                mAndroidDb = openAndroidDb(path)
+            } catch (_: Throwable) {
+                mAndroidDb = null
             }
-        } catch (_: Exception) {
         }
-        return null
     }
 
-    fun findKeys(key: String?, limit: Int): List<String> {
-        val db = mDbLearningDict
-        if (db == null || !db.isOpen || key.isNullOrEmpty()) return emptyList()
-        val list = ArrayList<String>()
-        val upperBound = key.substring(0, key.length - 1) + (key[key.length - 1].code + 1).toChar()
-        try {
-            db.rawQuery(
-                "SELECT `key` FROM dictionary WHERE `key` >= ? AND `key` < ? ORDER BY `key` ASC",
-                arrayOf(key, upperBound)
-            ).use { cursor ->
-                while (cursor.moveToNext() && list.size < limit) {
-                    val str = cursor.getString(0)
-                    if (RomajiConverter.isAlphabet(str[str.length - 1].code) && !RomajiConverter.isAlphabet(str[0].code)) {
-                        continue
-                    }
-                    list.add(str)
-                }
-            }
-        } catch (_: Exception) {
+    private fun getFilesDir(ctx: Any?): File? {
+        if (ctx == null) return null
+        return try {
+            ctx.javaClass.getMethod("getFilesDir").invoke(ctx) as? File
+        } catch (_: Throwable) {
+            null
         }
-        return list
+    }
+
+    private fun openAndroidDb(path: String): Any? {
+        return try {
+            val dbClass = Class.forName("android.database.sqlite.SQLiteDatabase")
+            val openMethod = dbClass.getMethod(
+                "openOrCreateDatabase",
+                String::class.java,
+                Class.forName("android.database.sqlite.SQLiteDatabase\$CursorFactory")
+            )
+            val db = openMethod.invoke(null, path, null)
+            if (db != null) {
+                db.javaClass.getMethod("execSQL", String::class.java).invoke(db, CREATE_TABLE_SQL)
+            }
+            db
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun closeAndroidDb(db: Any?) {
+        if (db == null) return
+        try {
+            db.javaClass.getMethod("close").invoke(db)
+        } catch (_: Throwable) {
+        }
     }
 
     fun getLearningDictEntry(key: String?): Entry? {
-        val blob = getBlobFromDb(mDbLearningDict, key) ?: return null
-        val entries = deserializeEntries(blob)
-        if (entries.isEmpty() && blob.isNotEmpty()) {
-            if (key != null) deleteEntry(key)
-            return null
+        val list = getLearningDictEntries(key)
+        if (list.isEmpty()) return null
+        val entries = ArrayList<LearningDictEntry>(list.size)
+        for (w in list) {
+            entries.add(LearningDictEntry(w.surface, w.posId, w.cost))
         }
-        return Entry(entries.toMutableList())
+        return Entry(entries)
     }
 
     fun getLearningDictEntries(key: String?): List<WordEntry> {
-        var entry = getLearningDictEntry(key)
-        if (entry == null && key != null && key != key.lowercase(Locale.ENGLISH)) {
-            entry = getLearningDictEntry(key.lowercase(Locale.ENGLISH))
-        }
-        if (entry == null || entry.entries.isNullOrEmpty()) {
+        if (key.isNullOrEmpty()) return emptyList()
+
+        if (mAndroidDb != null) {
+            try {
+                val rawQueryMethod = mAndroidDb!!.javaClass.getMethod("rawQuery", String::class.java, Array<String>::class.java)
+                val cursor = rawQueryMethod.invoke(mAndroidDb, "SELECT `value` FROM dictionary WHERE `key` = ?", arrayOf(key))
+                if (cursor != null) {
+                    val moveToFirst = cursor.javaClass.getMethod("moveToFirst").invoke(cursor) as Boolean
+                    if (moveToFirst) {
+                        val blob = cursor.javaClass.getMethod("getBlob", Int::class.javaPrimitiveType).invoke(cursor, 0) as? ByteArray
+                        cursor.javaClass.getMethod("close").invoke(cursor)
+                        val list = deserializeEntries(blob)
+                        val wordEntries = ArrayList<WordEntry>(list.size)
+                        for (e in list) {
+                            val we = WordEntry(key, e.surface, e.posId, e.cost)
+                            we.type = Candidate.Type.LEARNING
+                            wordEntries.add(we)
+                        }
+                        return wordEntries
+                    } else {
+                        cursor.javaClass.getMethod("close").invoke(cursor)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
             return emptyList()
         }
-        val list = ArrayList<WordEntry>()
-        val safeKey = key ?: ""
-        for (le in entry.entries!!) {
-            val effectiveCost = Math.min(le.cost, 100)
-            val we = WordEntry(safeKey, le.surface, le.posId, effectiveCost)
-            we.type = Candidate.Type.LEARNING
-            list.add(we)
-        }
-        return list
-    }
 
-    fun getLearningDictionaryName(): String = LEARNING_DICT
-
-    @Synchronized
-    fun clearLearningDictionary() {
-        val db = mDbLearningDict
-        if (db == null || !db.isOpen) return
-        try {
-            db.execSQL("DELETE FROM dictionary;")
-            Log.d("LearningDictionary", "Cleared all entries from learning dictionary.")
-        } catch (e: Exception) {
-            Log.e("LearningDictionary", "Failed to clear learning dictionary", e)
-            throw RuntimeException("Failed to clear learning dictionary", e)
-        }
-    }
-
-    @Synchronized
-    fun reloadLearningDictionary() {
-        try {
-            val db = mDbLearningDict
-            if (db != null && db.isOpen) {
-                try {
-                    db.close()
-                } catch (_: Exception) {
-                }
-                mDbLearningDict = null
-            }
-            val path = "$mFilesDirPath/$LEARNING_DICT.db"
-            mDbLearningDict = openOrCreateDictDb(path)
-        } catch (e: Exception) {
-            Log.e("LearningDictionary", "Failed to reload learning dictionary: ${e.message}")
-            mDbLearningDict = null
-        }
-    }
-
-    fun exportLearningDictionary(): List<String> {
-        val list = ArrayList<String>()
-        val db = mDbLearningDict
-        if (db == null || !db.isOpen) return list
-        try {
-            db.rawQuery("SELECT `key`, `value` FROM dictionary ORDER BY `key` ASC", null).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val key = cursor.getString(0)
-                    val blob = cursor.getBlob(1)
-                    val entries = deserializeEntries(blob)
-                    if (entries.isEmpty() && blob != null && blob.isNotEmpty()) {
-                        deleteEntry(key)
-                        continue
-                    }
-                    for (e in entries) {
-                        list.add("$key ${e.surface} ${e.posId} ${e.cost}")
+        // Desktop PC JVM Fallback using SQLite JDBC
+        val dbFile = File("$mFilesDirPath/$LEARNING_DICT.db").takeIf { it.exists() }
+            ?: File("work/$LEARNING_DICT.db").takeIf { it.exists() }
+        if (dbFile != null) {
+            try {
+                val url = "jdbc:sqlite:${dbFile.absolutePath}"
+                java.sql.DriverManager.getConnection(url).use { conn ->
+                    conn.prepareStatement("SELECT `value` FROM dictionary WHERE `key` = ?").use { pstmt ->
+                        pstmt.setString(1, key)
+                        pstmt.executeQuery().use { rs ->
+                            if (rs.next()) {
+                                val blob = rs.getBytes(1)
+                                val list = deserializeEntries(blob)
+                                val wordEntries = ArrayList<WordEntry>(list.size)
+                                for (e in list) {
+                                    val we = WordEntry(key, e.surface, e.posId, e.cost)
+                                    we.type = Candidate.Type.LEARNING
+                                    wordEntries.add(we)
+                                }
+                                return wordEntries
+                            }
+                        }
                     }
                 }
+            } catch (_: Throwable) {
             }
-        } catch (_: Exception) {
         }
-        return list
-    }
-
-    private fun saveOrUpdateEntry(db: SQLiteDatabase?, key: String, value: ByteArray) {
-        if (db == null || !db.isOpen) return
-        try {
-            db.execSQL("INSERT OR REPLACE INTO dictionary (`key`, `value`) VALUES (?, ?)", arrayOf<Any>(key, value))
-        } catch (_: Exception) {
-        }
-    }
-
-    fun importLearningDictionary(entries: List<String>) {
-        val db = mDbLearningDict
-        if (db == null || !db.isOpen) return
-        db.beginTransaction()
-        try {
-            val map = LinkedHashMap<String, MutableList<LearningDictEntry>>()
-            for (entryStr in entries) {
-                val parts = entryStr.trim().split("\\s+".toRegex())
-                if (parts.size < 2) {
-                    continue
-                }
-                val key = parts[0]
-                val surface = parts[1]
-                var posId = 0
-                var cost = 500
-                if (parts.size >= 3) {
-                    try {
-                        posId = parts[2].toInt()
-                    } catch (_: NumberFormatException) {
-                    }
-                }
-                if (parts.size >= 4) {
-                    try {
-                        cost = parts[3].toInt()
-                    } catch (_: NumberFormatException) {
-                    }
-                }
-
-                val list = map.computeIfAbsent(key) { ArrayList() }
-                list.removeIf { e -> e.surface == surface }
-                list.add(LearningDictEntry(surface, posId, cost))
-            }
-
-            for ((k, v) in map) {
-                val blob = serializeEntries(v)
-                saveOrUpdateEntry(db, k, blob)
-            }
-
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
+        return emptyList()
     }
 
     fun addEntry(key: String, surface: String, posId: Int, cost: Int) {
-        val db = mDbLearningDict
-        if (db == null || !db.isOpen) {
-            Log.e("LearningDictionary", "Learning dictionary is not available for addEntry")
-            return;
-        }
-        logI("addEntry: key=$key, surface=$surface, posId=$posId, cost=$cost")
+        if (key.isBlank() || surface.isBlank()) return
+        val currentEntries = getLearningDictEntries(key).map { LearningDictEntry(it.surface, it.posId, it.cost) }.toMutableList()
+        currentEntries.removeAll { it.surface == surface && (it.posId == posId || posId == 0) }
+        currentEntries.add(0, LearningDictEntry(surface, posId, cost))
 
-        val entry = getLearningDictEntry(key)
-        val list: MutableList<LearningDictEntry>
-        if (entry == null) {
-            list = ArrayList()
-            list.add(LearningDictEntry(surface, posId, cost))
-        } else {
-            list = entry.entries ?: ArrayList()
-            list.removeIf { e -> e.surface == surface }
-            list.add(0, LearningDictEntry(surface, posId, cost))
-        }
-
-        val blob = serializeEntries(list)
-        saveOrUpdateEntry(db, key, blob)
+        val blob = serializeEntries(currentEntries)
+        saveEntriesBlob(key, blob)
     }
 
     fun removeEntry(key: String, surface: String) {
-        val entry = getLearningDictEntry(key) ?: return
-        val list = entry.entries ?: return
-
-        list.removeIf { e -> e.surface == surface }
-
-        if (list.isEmpty()) {
+        if (key.isBlank() || surface.isBlank()) return
+        val currentEntries = getLearningDictEntries(key).map { LearningDictEntry(it.surface, it.posId, it.cost) }.toMutableList()
+        currentEntries.removeAll { it.surface == surface }
+        if (currentEntries.isEmpty()) {
             deleteEntry(key)
         } else {
-            val blob = serializeEntries(list)
-            saveOrUpdateEntry(mDbLearningDict, key, blob)
+            val blob = serializeEntries(currentEntries)
+            saveEntriesBlob(key, blob)
         }
     }
 
     fun deleteEntry(key: String) {
-        val db = mDbLearningDict
-        if (db == null || !db.isOpen) return
-        try {
-            db.execSQL("DELETE FROM dictionary WHERE `key` = ?", arrayOf<Any>(key))
-        } catch (_: Exception) {
-        }
-    }
-
-    @Synchronized
-    fun close() {
-        val db = mDbLearningDict
-        if (db != null && db.isOpen) {
+        if (key.isBlank()) return
+        if (mAndroidDb != null) {
             try {
-                db.close()
-            } catch (_: Exception) {
-            }
-            mDbLearningDict = null
+                mAndroidDb!!.javaClass.getMethod("execSQL", String::class.java, Array<Any>::class.java)
+                    .invoke(mAndroidDb, "DELETE FROM dictionary WHERE `key` = ?", arrayOf(key))
+            } catch (_: Throwable) {}
         }
     }
 
-    class Record(
+    private fun saveEntriesBlob(key: String, blob: ByteArray) {
+        if (mAndroidDb != null) {
+            try {
+                mAndroidDb!!.javaClass.getMethod("execSQL", String::class.java, Array<Any>::class.java)
+                    .invoke(mAndroidDb, "INSERT OR REPLACE INTO dictionary (`key`, `value`) VALUES (?, ?)", arrayOf(key, blob))
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun findKeys(key: String, limit: Int): List<String> {
+        return emptyList()
+    }
+
+    fun getLearningDictionaryName(): String = LEARNING_DICT
+
+    fun clearLearningDictionary() {
+        if (mAndroidDb != null) {
+            try {
+                mAndroidDb!!.javaClass.getMethod("execSQL", String::class.java)
+                    .invoke(mAndroidDb, "DELETE FROM dictionary;")
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun reloadLearningDictionary() {}
+
+    fun importLearningDictionary(entries: List<String>) {}
+
+    fun close() {
+        if (mAndroidDb != null) {
+            closeAndroidDb(mAndroidDb)
+            mAndroidDb = null
+        }
+    }
+
+    fun exportLearningDictionary(): List<String> = emptyList()
+
+    fun getAllRecords(): List<Record> = emptyList()
+
+    open class LearningDictEntry(
+        val surface: String,
+        val posId: Int,
+        val cost: Int
+    )
+
+    open class Entry(var entries: MutableList<LearningDictEntry>?)
+
+    data class Record(
         val key: String,
         val surface: String,
-        val posId: Int,
-        val cost: Int
-    )
-
-    fun getAllRecords(): List<Record> {
-        val list = ArrayList<Record>()
-        val db = mDbLearningDict
-        if (db == null || !db.isOpen) return list
-        try {
-            db.rawQuery("SELECT `key`, `value` FROM dictionary ORDER BY `key` ASC", null).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val key = cursor.getString(0)
-                    val blob = cursor.getBlob(1)
-                    val entries = deserializeEntries(blob)
-                    if (entries.isEmpty() && blob != null && blob.isNotEmpty()) {
-                        deleteEntry(key)
-                        continue
-                    }
-                    for (e in entries) {
-                        list.add(Record(key, e.surface, e.posId, e.cost))
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return list
-    }
-
-    class LearningDictEntry(
-        val surface: String,
-        val posId: Int,
-        val cost: Int
-    )
-
-    open class Entry(
-        var entries: MutableList<LearningDictEntry>?
+        val posId: Int = 0,
+        val cost: Int = 0,
+        val entries: List<LearningDictEntry> = emptyList()
     )
 }

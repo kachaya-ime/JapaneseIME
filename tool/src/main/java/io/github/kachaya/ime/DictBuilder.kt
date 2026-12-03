@@ -28,12 +28,13 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * data ディレクトリにある CSV データを読み込んでフィルタリング・ソートを行い、
- * 同じ読み（reading）ごとにまとめた上でバイナリ形式で SQLite データベース（system_dict）に保存するツールクラスです。
+ * すべての辞書生成パイプライン (TSV構築 -> CC100コスト再計算 -> SQLite DBコンパイル & アセット配備) を
+ * 1つのコマンド実行で完結させる統合 DictBuilder クラスです。
  */
 class DictBuilder constructor(
     private val workPath: Path = Paths.get("work"),
-    private val dataPath: Path = workPath.resolve("mecab-ipadic")
+    private val dataPath: Path = workPath.resolve("mecab-ipadic"),
+    private val maxCorpusLines: Long = 0L
 ) {
 
     private val skippedWriters: MutableMap<String, BufferedWriter> = LinkedHashMap()
@@ -41,145 +42,187 @@ class DictBuilder constructor(
 
     @Throws(IOException::class)
     fun build() {
-        DictDataFetcher(workPath, dataPath).prepareData()
-
-        if (!Files.exists(dataPath) || !Files.isDirectory(dataPath)) {
-            System.err.println("Data directory not found: ${dataPath.toAbsolutePath()}")
-            return
-        }
+        println("==================================================")
+        println("      JapaneseIME In-Memory Unified Pipeline")
+        println("==================================================")
 
         Files.createDirectories(workPath)
-        val tsvOutputPath = workPath.resolve(TSV_OUTPUT_FILENAME)
-        println("Starting dictionary building from: ${dataPath.toAbsolutePath()}")
 
-        val posStatsMap = HashMap<Int, PosStats>()
-        var entries = loadEntries(posStatsMap)
+        val posSet = LinkedHashSet<String>()
+        val posDefPath = workPath.resolve("pos-id.def")
 
-        sortAndWriteTsv(entries, tsvOutputPath)
+        // STEP 1: In-Memory Sudachi V1 TSV & POS Definitions
+        println("\n[STEP 1/3] Processing Sudachi V1 CSV Archives in Memory...")
+        val tsvBuilder = SudachiDictTsvBuilder(
+            workDir = workPath.resolve("sudachidict-raw-v1"),
+            posDefPath = posDefPath,
+            posBinPath = Paths.get(ASSETS_DIR).resolve(POS_ID_BIN_OUTPUT_FILENAME)
+        )
+        var parsedEntries = tsvBuilder.buildInMemory(posSet)
+        val posToIdMap = tsvBuilder.savePosDefinitions(posSet)
 
-        entries = adjustCosts(entries)
+        // STEP 2: In-Memory CC100 Corpus Cost Recalculation (if corpus is present)
+        val xzInDownloads = Paths.get("downloads", "ja.txt.xz")
+        val xzInWork = workPath.resolve("ja.txt.xz")
+        val txtInWork = workPath.resolve("cc100_ja.txt")
 
+        if (Files.exists(xzInDownloads) || Files.exists(xzInWork) || Files.exists(txtInWork)) {
+            println("\n[STEP 2/3] Recalculating Word Costs & Learning POS Transition Matrix with CC100 Corpus ($maxCorpusLines lines)...")
+            val costCalculator = Cc100CostCalculator(maxCorpusLines = maxCorpusLines)
+            parsedEntries = costCalculator.recalculateParsedEntriesInMemory(
+                entries = parsedEntries,
+                tagToIdMap = posToIdMap,
+                matrixOutputPath = Paths.get(ASSETS_DIR).resolve(MATRIX_OUTPUT_FILENAME)
+            )
+        } else {
+            println("\n[STEP 2/3] Corpus file not found, using default Sudachi costs.")
+        }
+
+        // STEP 3: In-Memory Entries -> SQLite System Dictionary Compilation & Asset Deployment
+        println("\n[STEP 3/3] Compiling SQLite System Dictionary ($SYSTEM_DICT_NAME.db) & Deploying Assets...")
         val dbPath = workPath.resolve("$SYSTEM_DICT_NAME.db")
-        buildSqliteDatabase(entries, dbPath)
+        buildSqliteFromParsedEntries(parsedEntries, posToIdMap, dbPath)
 
-        val sourceDbFile = dbPath
-        val path = Paths.get(ASSETS_DIR)
-        val zipOutputFile = path.resolve("$SYSTEM_DICT_NAME.db.zip")
-        zipAndChecksumDatabase(sourceDbFile, zipOutputFile, path.resolve("dict_checksum.txt"))
+        val assetsPath = Paths.get(ASSETS_DIR)
+        val zipOutputFile = assetsPath.resolve("$SYSTEM_DICT_NAME.db.zip")
+        zipAndChecksumDatabase(dbPath, zipOutputFile, assetsPath.resolve("dict_checksum.txt"))
 
         val dumpTsvPath = workPath.resolve(DB_DUMP_FILENAME)
         dumpDbToTsv(dbPath, dumpTsvPath)
 
         processLeftIdDef()
-        processMatrixDef()
         processEmojiData()
 
-        println("Dictionary building completed. Output saved to ${tsvOutputPath.toAbsolutePath()}")
+        println("\n==================================================")
+        println("      Unified Dictionary Building Completed!")
+        println("==================================================")
+        println("  SQLite DB: ${dbPath.toAbsolutePath()}")
+        println("  Asset Zip: ${zipOutputFile.toAbsolutePath()}")
+        println("==================================================")
+    }
+
+    @Throws(IOException::class)
+    private fun buildSqliteFromParsedEntries(
+        parsedEntries: List<SudachiDictTsvBuilder.ParsedEntry>,
+        posToIdMap: Map<String, Int>,
+        dbPath: Path
+    ) {
+        println("Grouping ${parsedEntries.size} in-memory entries by reading and saving to SQLite database...")
+        val groupedEntries = LinkedHashMap<String, MutableList<Entry>>()
+        for (pe in parsedEntries) {
+            val pid = posToIdMap[pe.posStr] ?: 49
+            val cost = pe.cost.toIntOrNull() ?: 5000
+            groupedEntries.computeIfAbsent(pe.reading) { ArrayList() }.add(Entry(pe.surface, pid, cost))
+        }
+
+        val parent = dbPath.parent
+        if (parent != null) Files.createDirectories(parent)
+        try {
+            Files.deleteIfExists(dbPath)
+        } catch (_: IOException) {}
+
+        println("Creating SQLite database at: ${dbPath.toAbsolutePath()}")
+        val url = "jdbc:sqlite:${dbPath.toAbsolutePath()}"
+
+        try {
+            DriverManager.getConnection(url).use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("PRAGMA journal_mode = OFF;")
+                    stmt.execute("PRAGMA synchronous = OFF;")
+                }
+                conn.autoCommit = false
+
+                conn.createStatement().use { stmt ->
+                    stmt.execute("CREATE TABLE IF NOT EXISTS dictionary (`key` TEXT PRIMARY KEY, `value` BLOB NOT NULL) WITHOUT ROWID;")
+                }
+
+                val insertSql = "INSERT INTO dictionary (`key`, `value`) VALUES (?, ?);"
+                conn.prepareStatement(insertSql).use { pstmt ->
+                    for ((reading, list) in groupedEntries) {
+                        val bytes = serialize(list)
+                        pstmt.setString(1, reading)
+                        pstmt.setBytes(2, bytes)
+                        pstmt.addBatch()
+                    }
+                    pstmt.executeBatch()
+                }
+                conn.commit()
+            }
+        } catch (e: SQLException) {
+            throw IOException("Failed to create SQLite database at $dbPath", e)
+        }
+        println("SQLite database successfully saved to: ${dbPath.toAbsolutePath()}")
     }
 
     @Throws(IOException::class)
     private fun loadEntries(posStatsMap: MutableMap<Int, PosStats>): List<DictEntry> {
         val rawEntries = ArrayList<DictEntry>()
-        skippedWriters.clear()
-        skippedCounts.clear()
+        val sudachiTsvPath = workPath.resolve("sudachi_dict_v1.tsv")
+        val posDefPath = workPath.resolve("pos-id.def")
 
-        try {
-            for (fileName in TARGET_FILES) {
-                val csvFile = dataPath.resolve(fileName)
-                if (Files.exists(csvFile)) {
-                    readIpadicCsvFileToRaw(csvFile, rawEntries, posStatsMap)
-                } else {
-                    println("Target CSV file not found (skipped): $fileName")
+        if (Files.exists(sudachiTsvPath) && Files.exists(posDefPath)) {
+            println("Loading entries from Sudachi TSV: ${sudachiTsvPath.toAbsolutePath()}")
+            val posToIdMap = HashMap<String, Int>()
+            Files.newBufferedReader(posDefPath, StandardCharsets.UTF_8).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val l = line?.trim() ?: continue
+                    val parts = l.split("\t")
+                    if (parts.size >= 2) {
+                        val pid = parts[0].toIntOrNull() ?: continue
+                        posToIdMap[parts[1]] = pid
+                    }
                 }
             }
-        } finally {
-            for (writer in skippedWriters.values) {
-                try {
-                    writer?.close()
-                } catch (_: IOException) {
+
+            Files.newBufferedReader(sudachiTsvPath, StandardCharsets.UTF_8).use { reader ->
+                var line: String?
+                var lineCount = 0L
+                while (reader.readLine().also { line = it } != null) {
+                    lineCount++
+                    val l = line?.trim() ?: continue
+                    if (l.isEmpty() || l.startsWith("#")) continue
+                    val parts = l.split("\t")
+                    if (parts.size >= 4) {
+                        val reading = parts[0]
+                        val surface = parts[1]
+                        val posStr = parts[2]
+                        val cost = parts[3].toIntOrNull() ?: 5000
+                        val posId = posToIdMap[posStr] ?: 49
+
+                        val entry = DictEntry(
+                            surface = surface,
+                            leftId = posId,
+                            rightId = posId,
+                            cost = cost,
+                            pos = posStr,
+                            pos1 = posStr,
+                            pos2 = "*",
+                            pos3 = "*",
+                            ctype = "*",
+                            cform = "*",
+                            base = surface,
+                            reading = reading,
+                            rawReading = reading,
+                            fileName = "sudachi_dict_v1.tsv",
+                            originalLine = l,
+                            lineNumber = lineCount
+                        )
+                        rawEntries.add(entry)
+                        val stats = posStatsMap.computeIfAbsent(posId) { PosStats() }
+                        stats.add(cost)
+                    }
                 }
             }
+            println("Total loaded entries from Sudachi TSV: ${rawEntries.size}")
+            return rawEntries
         }
 
-        println("Total raw loaded entries: ${rawEntries.size}")
-
-        val filteredEntries = filterEntries(rawEntries)
-
-        println("Total filtered entries: ${filteredEntries.size}")
-        println("Skipped summary:")
-        for ((key, value) in skippedCounts) {
-            println("  - $key: $value")
-        }
-        return filteredEntries
+        System.err.println("Error: sudachi_dict_v1.tsv or pos-id.def not found in ${workPath.toAbsolutePath()}")
+        return emptyList()
     }
 
-    @Throws(IOException::class)
-    private fun sortAndWriteTsv(entries: List<DictEntry>, tsvOutputPath: Path) {
-        println("Sorting entries by reading (Gojuon order)...")
-        (entries as ArrayList<DictEntry>).sortWith(
-            Comparator
-                .comparing<DictEntry, String> { e -> e.reading }
-                .thenComparing<String> { e -> e.surface }
-                .thenComparingInt { e -> e.leftId }
-                .thenComparingInt { e -> e.rightId }
-                .thenComparingInt { e -> e.cost }
-                .thenComparing<String> { e -> e.fileName }
-        )
 
-        println("Outputting TSV to: ${tsvOutputPath.toAbsolutePath()}")
-        Files.newBufferedWriter(tsvOutputPath, StandardCharsets.UTF_8).use { writer ->
-            for (entry in entries) {
-                writer.write(entry.reading)
-                writer.write("\t")
-                writer.write(entry.surface)
-                writer.write("\t")
-                writer.write(entry.leftId.toString())
-                writer.write("\t")
-                writer.write(entry.toFeatureString())
-                writer.write("\t")
-                writer.write(entry.cost.toString())
-                writer.write("\t")
-                writer.write(entry.fileName)
-                writer.newLine()
-            }
-        }
-    }
-
-    private fun adjustCosts(entries: List<DictEntry>): List<DictEntry> {
-        println("Grouping entries by reading and POS (leftId)...")
-        val groupedByReadingAndPos = LinkedHashMap<ReadingPosKey, MutableList<DictEntry>>()
-        for (entry in entries) {
-            val key = ReadingPosKey(entry.reading, entry.leftId)
-            groupedByReadingAndPos.computeIfAbsent(key) { ArrayList() }.add(entry)
-        }
-
-        println("Processing groups and reassigning costs based on script rank...")
-        val updatedEntries = ArrayList<DictEntry>()
-
-        for ((_, list) in groupedByReadingAndPos) {
-            if (list.size != 1) {
-                val sortedCosts = list.map { e -> e.cost }.sorted()
-                val sortedEntries = ArrayList(list)
-                sortedEntries.sortWith(
-                    Comparator
-                        .comparingInt<DictEntry> { e -> getScriptRank(e.surface) }
-                        .thenComparingInt { e -> e.cost }
-                        .thenComparing<String> { e -> e.surface }
-                )
-
-                val processedList = ArrayList<DictEntry>()
-                for (i in sortedEntries.indices) {
-                    processedList.add(sortedEntries[i].withCost(sortedCosts[i]))
-                }
-
-                updatedEntries.addAll(processedList)
-            } else {
-                updatedEntries.addAll(list)
-            }
-        }
-
-        return updatedEntries
-    }
 
     @Throws(IOException::class)
     private fun buildSqliteDatabase(entries: List<DictEntry>, dbPath: Path) {
@@ -278,7 +321,7 @@ class DictBuilder constructor(
             if (checksumFile.parent != null) {
                 Files.createDirectories(checksumFile.parent)
             }
-            Files.writeString(checksumFile, checksum, StandardCharsets.UTF_8)
+            Files.write(checksumFile, checksum.toByteArray(StandardCharsets.UTF_8))
             println("Dict checksum (SHA-256) written to: ${checksumFile.toAbsolutePath()}")
         } catch (e: NoSuchAlgorithmException) {
             System.err.println("Failed to compute SHA-256 checksum: ${e.message}")
@@ -286,17 +329,18 @@ class DictBuilder constructor(
     }
 
     private fun processLeftIdDef() {
-        val inputLeftIdDefPath = dataPath.resolve("left-id.def")
+        val posDefPath = workPath.resolve("pos-id.def")
+        val inputLeftIdDefPath = if (Files.exists(posDefPath)) posDefPath else dataPath.resolve("left-id.def")
         if (Files.exists(inputLeftIdDefPath)) {
             try {
                 val outputIdDefBinPath = Paths.get(ASSETS_DIR).resolve(POS_ID_BIN_OUTPUT_FILENAME)
                 convertLeftIdDefToBinary(inputLeftIdDefPath, outputIdDefBinPath)
             } catch (e: Exception) {
-                System.err.println("Failed to process left-id.def to binary: ${e.message}")
+                System.err.println("Failed to process pos-id.def to binary: ${e.message}")
                 e.printStackTrace()
             }
         } else {
-            println("Source left-id.def not found at: ${inputLeftIdDefPath.toAbsolutePath()}")
+            println("Source pos-id.def not found at: ${inputLeftIdDefPath.toAbsolutePath()}")
         }
     }
 
@@ -336,171 +380,89 @@ class DictBuilder constructor(
         }
     }
 
-    @Throws(IOException::class)
-    protected fun readIpadicCsvFileToRaw(csvFile: Path, rawEntries: MutableList<DictEntry>, posStatsMap: MutableMap<Int, PosStats>) {
-        println("Processing ipadic CSV file: ${csvFile.fileName}")
-        val fileName = csvFile.fileName.toString()
-
-        BufferedReader(InputStreamReader(Files.newInputStream(csvFile), Charset.forName("EUC-JP"))).use { reader ->
-            var line: String?
-            var lineCount = 0L
-            while (reader.readLine().also { line = it } != null) {
-                lineCount++
-                val l = line?.trim() ?: continue
-                if (l.isEmpty()) {
-                    continue
-                }
-                val entry = DictEntry.fromCsvLine(l, fileName, lineCount)
-                if (entry != null) {
-                    rawEntries.add(entry)
-                    val stats = posStatsMap.computeIfAbsent(entry.leftId) { PosStats() }
-                    stats.add(entry.cost)
-                }
-            }
-        }
-    }
-
-    protected fun filterEntries(rawEntries: List<DictEntry>): List<DictEntry> {
-        val filtered = ArrayList<DictEntry>()
-
-        for (rawEntry in rawEntries) {
-            var entry = rawEntry
-
-            var skip = false
-            when (entry.pos) {
-                "助詞" -> {
-                    if (!entry.surface.matches("^[\\p{IsHan}\\p{IsHiragana}]+$".toRegex())) {
-                        logSkipped("particle_surface_not_hiragana", entry)
-                        skip = true
-                    }
-                }
-                "名詞" -> {
-                    when (entry.pos1) {
-                        "一般" -> {
-                            entry = entry.withCost(entry.cost + 1000)
-                        }
-                        "固有名詞" -> {
-                            if ("組織" == entry.pos2) {
-                                entry = entry.withCost(entry.cost + 5000)
-                            } else {
-                                entry = entry.withCost(entry.cost + 3000)
-                            }
-                        }
-                    }
-                }
-
-                else -> {}
-            }
-
-            if (skip) {
-                continue
-            }
-
-            filtered.add(entry)
-        }
-
-        return filtered
-    }
-
-    @Synchronized
-    protected fun logSkipped(reason: String, entry: DictEntry) {
-        skippedCounts.merge(reason, 1L) { a, b -> a + b }
-        var writer = skippedWriters[reason]
-        if (writer == null) {
-            try {
-                val path = workPath.resolve("skipped_$reason.tsv")
-                if (path.parent != null) {
-                    Files.createDirectories(path.parent)
-                }
-                writer = Files.newBufferedWriter(path, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING)
-                skippedWriters[reason] = writer
-                println("Skipped log ($reason) saved to: ${path.toAbsolutePath()}")
-            } catch (_: IOException) {
-            }
-        }
-        if (writer != null) {
-            try {
-                writer.write("${entry.fileName}\t${entry.lineNumber}\t${entry.originalLine}")
-                writer.newLine()
-                writer.flush()
-            } catch (_: IOException) {
-            }
-        }
-    }
-
     companion object {
         const val SYSTEM_DICT_NAME = "system_dict"
 
         private const val ASSETS_DIR = "app/src/main/assets/dictionary/"
-        private const val MATRIX_OUTPUT_FILENAME = "matrix.bin"
+        private const val MATRIX_OUTPUT_FILENAME = "pos_matrix.bin"
         private const val POS_ID_BIN_OUTPUT_FILENAME = "pos_id.bin"
 
         private const val TSV_OUTPUT_FILENAME = "dict_entries.tsv"
         private const val DB_DUMP_FILENAME = "system_dict_dump.tsv"
 
-        private val TARGET_FILES = listOf(
-            "Adj.csv",
-            "Adnominal.csv",
-            "Adverb.csv",
-            "Auxil.csv",
-            "Conjunction.csv",
-//            "Filler.csv",
-//            "Interjection.csv",
-            "Noun.adjv.csv",
-            "Noun.adverbal.csv",
-            "Noun.csv",
-            "Noun.demonst.csv",
-            "Noun.nai.csv",
-            "Noun.name.csv",
-            "Noun.number.csv",
-            "Noun.org.csv",
-            "Noun.others.csv",
-            "Noun.place.csv",
-            "Noun.proper.csv",
-            "Noun.verbal.csv",
-//            "Others.csv",
-            "Postp-col.csv",
-            "Postp.csv",
-            "Prefix.csv",
-            "Suffix.csv",
-//            "Symbol.csv",
-            "Verb.csv"
-        )
+        @Throws(IOException::class)
+        fun serialize(entries: List<Entry>): ByteArray {
+            val baos = ByteArrayOutputStream()
+            DataOutputStream(baos).use { dos ->
+                dos.writeInt(entries.size)
+                for (e in entries) {
+                    dos.writeUTF(e.surface)
+                    dos.writeShort(e.posId)
+                    dos.writeShort(e.cost)
+                }
+            }
+            return baos.toByteArray()
+        }
+
+        @Throws(IOException::class)
+        fun deserialize(data: ByteArray?): List<Entry> {
+            val entries = ArrayList<Entry>()
+            if (data == null) return entries
+            DataInputStream(ByteArrayInputStream(data)).use { dis ->
+                val count = dis.readInt()
+                for (i in 0..<count) {
+                    val surface = dis.readUTF()
+                    val posId = dis.readShort().toInt()
+                    val cost = dis.readShort().toInt()
+                    entries.add(Entry(surface, posId, cost))
+                }
+            }
+            return entries
+        }
 
         @JvmStatic
         fun main(args: Array<String>) {
             try {
-                val builder = DictBuilder()
+                val maxLines = if (args.isNotEmpty()) args[0].toLongOrNull() ?: 0L else 0L
+                val builder = DictBuilder(maxCorpusLines = maxLines)
                 builder.build()
             } catch (e: Exception) {
                 System.err.println("Error in DictBuilder: ${e.message}")
                 e.printStackTrace()
             }
         }
+    }
 
 
 
         @Throws(IOException::class)
         fun convertLeftIdDefToBinary(inputDefPath: Path, outputPath: Path) {
-            println("Converting left-id.def (EUC-JP) to binary pos_id.bin: ${inputDefPath.toAbsolutePath()}")
+            println("Converting POS ID def to binary pos_id.bin: ${inputDefPath.toAbsolutePath()}")
             if (!Files.exists(inputDefPath)) {
-                throw FileNotFoundException("left-id.def not found at: ${inputDefPath.toAbsolutePath()}")
+                throw FileNotFoundException("pos-id.def not found at: ${inputDefPath.toAbsolutePath()}")
             }
 
-            val lines = Files.readAllLines(inputDefPath, Charset.forName("EUC-JP"))
+            val charset = try {
+                Files.readAllLines(inputDefPath, StandardCharsets.UTF_8)
+                StandardCharsets.UTF_8
+            } catch (_: Exception) {
+                Charset.forName("EUC-JP")
+            }
+
+            val lines = Files.readAllLines(inputDefPath, charset)
             val idMap = HashMap<Int, String>()
             var maxId = -1
 
             for (line in lines) {
                 val trimmed = line.trim()
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("品詞ID")) {
                     continue
                 }
-                val spaceIdx = trimmed.indexOf(' ')
-                if (spaceIdx != -1) {
+                val parts = trimmed.split(Regex("[\\s\\t]+"), limit = 2)
+                if (parts.size >= 2) {
                     try {
-                        val id = trimmed.substring(0, spaceIdx).trim().toInt()
-                        val posStr = trimmed.substring(spaceIdx + 1).trim()
+                        val id = parts[0].trim().toInt()
+                        val posStr = parts[1].trim()
                         idMap[id] = posStr
                         if (id > maxId) {
                             maxId = id
@@ -516,7 +478,7 @@ class DictBuilder constructor(
             val baos = ByteArrayOutputStream()
             DataOutputStream(baos).use { dos ->
                 dos.writeShort(size)
-                for (i in 0..<size) {
+                for (i in 0 until size) {
                     dos.writeUTF(posArray[i])
                 }
             }
@@ -529,7 +491,7 @@ class DictBuilder constructor(
             } catch (_: IOException) {
             }
             Files.write(outputPath, baos.toByteArray())
-            println("Successfully saved binary pos_id.bin to: ${outputPath.toAbsolutePath()}")
+            println("Successfully saved binary pos_id.bin (${size} tags) to: ${outputPath.toAbsolutePath()}")
         }
 
         @Throws(IOException::class)
@@ -606,7 +568,7 @@ class DictBuilder constructor(
                 jsonFile = File("app/src/main/assets/emojis.json")
             }
             if (jsonFile.exists()) {
-                val jsonContent = Files.readString(jsonFile.toPath())
+                val jsonContent = String(Files.readAllBytes(jsonFile.toPath()), StandardCharsets.UTF_8)
                 BufferedReader(StringReader(jsonContent)).use { reader ->
                     var line: String?
                     var currentGroup = "Smileys & Emotion"
@@ -740,7 +702,7 @@ class DictBuilder constructor(
                 Files.deleteIfExists(outputTxtPath)
             } catch (_: IOException) {
             }
-            Files.writeString(outputTxtPath, sb.toString(), StandardCharsets.UTF_8)
+            Files.write(outputTxtPath, sb.toString().toByteArray(StandardCharsets.UTF_8))
             println("Successfully generated emoji.txt at: ${outputTxtPath.toAbsolutePath()}")
         }
 
@@ -753,20 +715,31 @@ class DictBuilder constructor(
             }
 
             val idMap = HashMap<Int, String>()
-            val defPath = dbPath.resolveSibling("mecab-ipadic").resolve("left-id.def")
+            val posDefPath = dbPath.resolveSibling("pos-id.def")
+            val mecabDefPath = dbPath.resolveSibling("mecab-ipadic").resolve("left-id.def")
+            val defPath = if (Files.exists(posDefPath)) posDefPath else mecabDefPath
+
             if (Files.exists(defPath)) {
                 try {
-                    val lines = Files.readAllLines(defPath, Charset.forName("EUC-JP"))
+                    val charset = if (defPath == posDefPath) StandardCharsets.UTF_8 else Charset.forName("EUC-JP")
+                    val lines = Files.readAllLines(defPath, charset)
                     for (line in lines) {
                         val trimmed = line.trim()
                         if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-                        val spaceIdx = trimmed.indexOf(' ')
-                        if (spaceIdx != -1) {
-                            try {
-                                val id = trimmed.substring(0, spaceIdx).trim().toInt()
-                                val posStr = trimmed.substring(spaceIdx + 1).trim()
-                                idMap[id] = posStr
-                            } catch (_: NumberFormatException) {}
+                        val parts = trimmed.split("\t")
+                        if (parts.size >= 2) {
+                            val id = parts[0].toIntOrNull() ?: continue
+                            val posTag = parts[1]
+                            idMap[id] = posTag
+                        } else {
+                            val spaceIdx = trimmed.indexOf(' ')
+                            if (spaceIdx != -1) {
+                                try {
+                                    val id = trimmed.substring(0, spaceIdx).trim().toInt()
+                                    val posStr = trimmed.substring(spaceIdx + 1).trim()
+                                    idMap[id] = posStr
+                                } catch (_: NumberFormatException) {}
+                            }
                         }
                     }
                 } catch (_: Exception) {}
@@ -951,53 +924,6 @@ class DictBuilder constructor(
         fun toFeatureString(): String {
             return listOf(pos, pos1, pos2, pos3, ctype, cform, base, reading).joinToString(",")
         }
-
-        companion object {
-            fun fromCsvLine(csvLine: String?, fileName: String, lineNumber: Long): DictEntry? {
-                if (csvLine.isNullOrBlank()) {
-                    return null
-                }
-
-                val tokens = java.util.regex.Pattern.compile(",").split(csvLine, -1)
-                if (tokens.size < 13) {
-                    return null
-                }
-
-                return try {
-                    val surface = tokens[0]
-                    val leftId = tokens[1].toInt()
-                    val rightId = tokens[2].toInt()
-                    val cost = tokens[3].toInt()
-
-                    if (leftId != rightId) {
-                        return null
-                    }
-                    if (cost <= 0) {
-                        return null
-                    }
-
-                    val pos = tokens[4]
-                    val pos1 = tokens[5]
-                    val pos2 = tokens[6]
-                    val pos3 = tokens[7]
-                    val ctype = tokens[8]
-                    val cform = tokens[9]
-
-                    val base = tokens[10]
-                    val rawReading = tokens[11]
-                    val reading = toHiragana(rawReading) ?: ""
-
-                    DictEntry(
-                        surface, leftId, rightId, cost,
-                        pos, pos1, pos2, pos3,
-                        ctype, cform, base,
-                        reading, rawReading, fileName, csvLine, lineNumber
-                    )
-                } catch (_: NumberFormatException) {
-                    null
-                }
-            }
-        }
     }
 
     class Entry(
@@ -1005,4 +931,3 @@ class DictBuilder constructor(
         val posId: Int,
         val cost: Int
     )
-}

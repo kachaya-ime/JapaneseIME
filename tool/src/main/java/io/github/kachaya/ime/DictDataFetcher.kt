@@ -2,16 +2,14 @@ package io.github.kachaya.ime
 
 import java.io.BufferedInputStream
 import java.io.IOException
-import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 
 /**
- * 辞書データファイルのダウンロードや展開（tar.gz, xz）を担当するクラスです。
+ * 辞書データおよび補助リソース（emoji-test.txt, left-id.def）のダウンロードと準備を担当するクラスです。
  */
 class DictDataFetcher(
     private val workPath: Path,
@@ -19,7 +17,7 @@ class DictDataFetcher(
 ) {
 
     /**
-     * 必要に応じて emoji-test.txt や MeCab 辞書データを work ディレクトリ下に自動ダウンロード・展開して準備します。
+     * emoji-test.txt および UniDic left-id.def を準備します。
      */
     @Throws(IOException::class)
     fun prepareData() {
@@ -33,21 +31,45 @@ class DictDataFetcher(
             try {
                 downloadFile("https://raw.githubusercontent.com/unicode-org/unicodetools/refs/heads/main/unicodetools/data/emoji/dev/emoji-test.txt", emojiTestPath)
             } catch (e: Exception) {
-                println("Failed to download emoji-test.txt from primary URL: ${e.message}")
+                println("Failed to download emoji-test.txt: ${e.message}")
             }
         }
 
-        val nounCsvPath = dataPath.resolve("Noun.csv")
-        if (!Files.exists(nounCsvPath)) {
-            val tarGzPath = downloadDir.resolve("mecab-ipadic-2.7.0-20070610.tar.gz")
-            try {
-                if (!Files.exists(tarGzPath)) {
-                    downloadFile("https://drive.google.com/uc?export=download&id=1aQCOnE4aGPz-3tXpt6Mok2fcPgbnnouh", tarGzPath)
+        val leftIdPath = dataPath.resolve("left-id.def")
+        if (!Files.exists(leftIdPath)) {
+            val unidicZipPath = downloadDir.resolve("unidic-mecab-2.1.2_src.zip")
+            if (!Files.exists(unidicZipPath)) {
+                try {
+                    downloadFile("https://clrd.ninjal.ac.jp/unidic_archive/cwj/2.1.2/unidic-mecab-2.1.2_src.zip", unidicZipPath)
+                } catch (e: Exception) {
+                    println("Failed to download unidic-mecab archive: ${e.message}")
                 }
-                extractTarGz(tarGzPath, dataPath)
-            } catch (e: Exception) {
-                System.err.println("Failed to download or extract mecab-ipadic: ${e.message}")
-                throw e
+            }
+
+            if (Files.exists(unidicZipPath)) {
+                println("Extracting left-id.def from ${unidicZipPath.fileName}...")
+                Files.newInputStream(unidicZipPath).use { fis ->
+                    BufferedInputStream(fis).use { bis ->
+                        ZipInputStream(bis).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                val entryName = entry.name.replace("\\", "/")
+                                if (entryName.endsWith("left-id.def") || entryName == "left-id.def") {
+                                    Files.newOutputStream(leftIdPath).use { os ->
+                                        val buffer = ByteArray(16384)
+                                        var read: Int
+                                        while (zis.read(buffer).also { read = it } != -1) {
+                                            os.write(buffer, 0, read)
+                                        }
+                                    }
+                                    break
+                                }
+                                entry = zis.nextEntry
+                            }
+                        }
+                    }
+                }
+                println("Extracted left-id.def successfully to: ${leftIdPath.toAbsolutePath()}")
             }
         }
     }
@@ -96,112 +118,6 @@ class DictDataFetcher(
                 }
             }
             println("Downloaded successfully.")
-        }
-
-        /**
-         * .tar.gz アーカイブを指定ディレクトリに展開します。
-         */
-        @Throws(IOException::class)
-        fun extractTarGz(tarGzPath: Path, outputDir: Path) {
-            println("Extracting ${tarGzPath.toAbsolutePath()} to ${outputDir.toAbsolutePath()}")
-            Files.createDirectories(outputDir)
-
-            Files.newInputStream(tarGzPath).use { fileIn ->
-                GZIPInputStream(fileIn).use { gzipIn ->
-                    BufferedInputStream(gzipIn).use { bufferedIn ->
-                        val headerBuf = ByteArray(512)
-                        while (true) {
-                            val bytesRead = readFully(bufferedIn, headerBuf)
-                            if (bytesRead < 512) {
-                                break
-                            }
-
-                            var allZeros = true
-                            for (b in headerBuf) {
-                                if (b != 0.toByte()) {
-                                    allZeros = false
-                                    break
-                                }
-                            }
-                            if (allZeros) {
-                                break
-                            }
-
-                            val name = parseString(headerBuf, 0, 100)
-                            val sizeStr = parseString(headerBuf, 124, 12)
-                            val size: Long = try {
-                                sizeStr.trim().toLong(8)
-                            } catch (_: NumberFormatException) {
-                                0L
-                            }
-
-                            val typeFlag = headerBuf[156]
-
-                            var targetName = name
-                            val slashIdx = name.indexOf('/')
-                            if (slashIdx != -1 && slashIdx < name.length - 1) {
-                                targetName = name.substring(slashIdx + 1)
-                            } else if (name.endsWith("/")) {
-                                targetName = ""
-                            }
-
-                            if (targetName.isNotEmpty() && targetName != ".") {
-                                val targetPath = outputDir.resolve(targetName)
-                                if (typeFlag == '5'.code.toByte() || name.endsWith("/")) {
-                                    Files.createDirectories(targetPath)
-                                } else {
-                                    val targetParent = targetPath.parent
-                                    if (targetParent != null) {
-                                        Files.createDirectories(targetParent)
-                                    }
-                                    Files.newOutputStream(targetPath).use { out ->
-                                        var remaining = size
-                                        val dataBuf = ByteArray(8192)
-                                        while (remaining > 0) {
-                                            val toRead = Math.min(remaining, dataBuf.size.toLong()).toInt()
-                                            val r = bufferedIn.read(dataBuf, 0, toRead)
-                                            if (r == -1) break
-                                            out.write(dataBuf, 0, r)
-                                            remaining -= r.toLong()
-                                        }
-                                    }
-                                }
-                            }
-
-                            val padding = (512 - (size % 512)) % 512
-                            if (padding > 0) {
-                                var skipped: Long = 0
-                                while (skipped < padding) {
-                                    val s = bufferedIn.skip(padding - skipped)
-                                    if (s <= 0) break
-                                    skipped += s
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            println("Extracted successfully.")
-        }
-
-        private fun readFully(inputStream: InputStream, buf: ByteArray): Int {
-            var totalRead = 0
-            while (totalRead < buf.size) {
-                val read = inputStream.read(buf, totalRead, buf.size - totalRead)
-                if (read == -1) {
-                    break
-                }
-                totalRead += read
-            }
-            return totalRead
-        }
-
-        private fun parseString(buf: ByteArray, offset: Int, length: Int): String {
-            var len = 0
-            while (len < length && buf[offset + len] != 0.toByte()) {
-                len++
-            }
-            return String(buf, offset, len, StandardCharsets.UTF_8).trim()
         }
     }
 }

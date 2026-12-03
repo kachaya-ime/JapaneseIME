@@ -6,6 +6,40 @@ plugins {
 
 dependencies {
     implementation libs.sqlite.jdbc
+    implementation libs.json
+    implementation libs.xz
+}
+
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src/main/java']
+        }
+        kotlin {
+            srcDirs = ['src/main/java', '../app/src/main/java']
+            exclude '**/keyboard/**'
+            exclude '**/InputService.kt'
+            exclude '**/InputView.kt'
+            exclude '**/JapaneseIME.kt'
+            exclude '**/LearningDictionaryTool.kt'
+            exclude '**/PredictionDictionaryTool.kt'
+            exclude '**/SettingsActivity.kt'
+            exclude '**/ShortcutActivity.kt'
+            exclude '**/viterbi/ViterbiEngine.kt'
+            exclude '**/engine/ComposingBuffer.kt'
+            exclude '**/engine/ConversionEngine.kt'
+            exclude '**/engine/InputAction.kt'
+            exclude '**/engine/InputEngine.kt'
+            exclude '**/engine/InputEngineUiBridge.kt'
+            exclude '**/engine/InputMode.kt'
+            exclude '**/engine/InputState.kt'
+            exclude '**/engine/KeyShortcutManager.kt'
+            exclude '**/engine/SuggestionProvider.kt'
+            exclude '**/engine/SegmentManager.kt'
+            exclude '**/dictionary/DictionaryManager.kt'
+            exclude '**/dictionary/CandidateLearner.kt'
+        }
+    }
 }
 
 application {
@@ -26,9 +60,7 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
-tasks.withType(JavaExec).configureEach {
-    jvmArgs "-Dfile.encoding=UTF-8"
-}
+
 
 tasks.register('runDictBuilder', JavaExec) {
     group = 'application'
@@ -38,6 +70,100 @@ tasks.register('runDictBuilder', JavaExec) {
     workingDir = rootProject.projectDir
     standardOutput = System.out
     errorOutput = System.err
+
+    def maxLines = project.hasProperty('maxCorpusLines') ? project.property('maxCorpusLines') : '0'
+    args = [maxLines.toString()]
+}
+
+tasks.register('buildSudachiTsv', JavaExec) {
+    group = 'application'
+    description = 'Downloads V1 SudachiDict raw CSVs, merges them, and generates TSV with (reading, surface, pos, cost)'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass.set('io.github.kachaya.ime.SudachiDictTsvBuilder')
+    workingDir = rootProject.projectDir
+    standardOutput = System.out
+    errorOutput = System.err
+}
+
+tasks.register('recalculateCc100Costs', JavaExec) {
+    group = 'application'
+    description = 'Streams CC100 Japanese corpus and recalculates word costs (-scale * log10(P(w))) in sudachi_dict_v1.tsv'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass.set('io.github.kachaya.ime.Cc100CostCalculator')
+    workingDir = rootProject.projectDir
+    standardOutput = System.out
+    errorOutput = System.err
+
+    def corpusFile = project.hasProperty('corpusFile') ? project.property('corpusFile') : 'downloads/ja.txt.xz'
+    def maxLines = project.hasProperty('maxCorpusLines') ? project.property('maxCorpusLines') : '10000'
+    args = [corpusFile.toString(), maxLines.toString()]
+}
+
+tasks.register('runViterbiEngineTest', JavaExec) {
+    group = 'application'
+    description = 'Runs the standalone PC JVM Viterbi conversion engine test program'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass.set('io.github.kachaya.ime.ViterbiEngineTest')
+    workingDir = rootProject.projectDir
+    standardOutput = System.out
+    errorOutput = System.err
+}
+
+tasks.register('exportDbToTsv', JavaExec) {
+    group = 'application'
+    description = 'Exports and dumps SQLite system_dict.db into human-readable TSV format'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass.set('io.github.kachaya.ime.DbTsvExporter')
+    workingDir = rootProject.projectDir
+    standardOutput = System.out
+    errorOutput = System.err
+}
+
+tasks.register('cleanUnusedAssets') {
+    group = 'application'
+    description = 'Deletes unused LLM/GGUF model files (jinen, zenz, tokenizer.json) from app assets'
+    doLast {
+        def assetsDir = rootProject.file('app/src/main/assets')
+        ['jinen-v2-xsmall-Q5_K_M.gguf', 'zenz-v3.2-xsmall.gguf', 'tokenizer.json'].each { fileName ->
+            def f = new File(assetsDir, fileName)
+            if (f.exists()) {
+                boolean deleted = f.delete()
+                println "Deleted unused asset ${f.name}: $deleted"
+            }
+        }
+    }
+}
+
+tasks.register('cleanObsoleteSudachiSources') {
+    group = 'application'
+    description = 'Deletes obsolete SudachiPy, SudachiRust, and old sudachi package files'
+    doLast {
+        def toolSrcDir = file('src/main/java/io/github/kachaya/ime')
+        def oldSudachiDir = new File(toolSrcDir, 'sudachi')
+        if (oldSudachiDir.exists()) {
+            oldSudachiDir.deleteDir()
+            println "Deleted obsolete directory: ${oldSudachiDir.absolutePath}"
+        }
+        def oldTest = new File(toolSrcDir, 'SudachiTest.kt')
+        if (oldTest.exists()) {
+            oldTest.delete()
+            println "Deleted obsolete test file: ${oldTest.absolutePath}"
+        }
+    }
+}
+
+tasks.register('buildFullDictionary') {
+    group = 'application'
+    description = 'Executes the complete dictionary pipeline end-to-end: buildSudachiTsv -> recalculateCc100Costs -> runDictBuilder'
+    dependsOn 'buildSudachiTsv', 'recalculateCc100Costs', 'runDictBuilder'
+}
+
+tasks.named('recalculateCc100Costs') {
+    mustRunAfter 'buildSudachiTsv'
+}
+
+tasks.named('runDictBuilder') {
+    mustRunAfter 'recalculateCc100Costs'
 }
 
 java {

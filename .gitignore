@@ -32,6 +32,7 @@ google-services.json
 
 # Project exclude paths
 /work/
+/downloads/
 /data/*
 !/data/prepare.bat
 /.artifacts/

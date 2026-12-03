@@ -1,7 +1,5 @@
 package io.github.kachaya.ime.viterbi
 
-import android.content.Context
-import android.util.Log
 import io.github.kachaya.ime.BuildConfig
 import io.github.kachaya.ime.dictionary.Candidate
 import io.github.kachaya.ime.dictionary.Dictionary
@@ -9,12 +7,13 @@ import io.github.kachaya.ime.dictionary.WordEntry
 
 /**
  * ViterbiアルゴリズムとN-best探索を用いて、読み（かな文字列）から最適な文節・文の変換候補を生成するデコーダークラスです。
+ * Pure Kotlin / JVM 互換 (Android 依存なし)
  */
 class ViterbiDecoder constructor(
     private val mDictionary: Dictionary?,
     private val mNBest: Int,
     maxWordLength: Int = DEFAULT_MAX_WORD_LENGTH,
-    context: Context? = null
+    context: Any? = null
 ) {
     companion object {
         private val TAG = ViterbiDecoder::class.java.simpleName
@@ -40,11 +39,15 @@ class ViterbiDecoder constructor(
 
     val maxWordLength: Int = if (maxWordLength > 0) maxWordLength else DEFAULT_MAX_WORD_LENGTH
 
-    private val mContext: Context? = context ?: mDictionary?.getContext()
+    private val mContext: Any? = context ?: mDictionary?.getContext()
 
     private fun println(obj: Any?) {
-        if (BuildConfig.DEBUG) {
-            Log.i(TAG, obj.toString())
+        try {
+            val logClass = Class.forName("android.util.Log")
+            val iMethod = logClass.getMethod("i", String::class.java, String::class.java)
+            iMethod.invoke(null, TAG, obj.toString())
+        } catch (_: Throwable) {
+            kotlin.io.println(obj.toString())
         }
     }
 
@@ -156,13 +159,11 @@ class ViterbiDecoder constructor(
         printDebugLog(finalPaths)
 
         val results = ArrayList<Candidate>()
-        val seenSurfaces = HashMap<String, Boolean>()
+        val seenSurfaces = HashSet<String>()
 
-        var count = 0
         for (path in finalPaths) {
-            if (count >= mNBest) break
+            if (results.size >= mNBest) break
 
-            val surfaceBuilder = StringBuilder()
             var learningDictInvolved = false
             var curr: PathNode? = path
             val words = ArrayList<PathNode>()
@@ -172,21 +173,48 @@ class ViterbiDecoder constructor(
                 curr = curr.prev
             }
 
-            for (w in words) {
-                surfaceBuilder.append(w.surface)
+            val segmentSurfacesList: List<List<String>> = words.map { w ->
+                if (w.isLearningWord()) {
+                    listOf(w.surface.orEmpty())
+                } else {
+                    val r = w.reading.orEmpty().ifEmpty { w.surface.orEmpty() }
+                    val candidates = mDictionary?.getCandidateSurfaces(r, w.posId)
+                    if (!candidates.isNullOrEmpty()) candidates else listOf(w.surface.orEmpty())
+                }
             }
 
-            val fullSurface = surfaceBuilder.toString()
-            if (fullSurface.isNotEmpty() && seenSurfaces.put(fullSurface, true) == null) {
-                val fullEntry = WordEntry(key, fullSurface, path.posId, path.totalCost)
-                val candidate = Candidate(fullSurface, fullSurface)
+            // 1. Primary candidate using top surface of each segment
+            val primarySurface = words.indices.joinToString("") { i -> segmentSurfacesList[i][0] }
+            if (primarySurface.isNotEmpty() && seenSurfaces.add(primarySurface)) {
+                val fullEntry = WordEntry(key, primarySurface, path.posId, path.totalCost)
+                val candidate = Candidate(primarySurface, primarySurface)
                     .setType(if (learningDictInvolved) Candidate.Type.LEARNING else Candidate.Type.SYSTEM)
                     .setEntry(fullEntry)
                     .setViterbiPathNode(path)
-
                 results.add(candidate)
             }
-            count++
+
+            // 2. Stage 2 Attachment: Expand surface variants for segments with homophone choices
+            for (i in words.indices) {
+                if (results.size >= mNBest) break
+                val variants = segmentSurfacesList[i]
+                if (variants.size > 1) {
+                    for (vIdx in 1 until minOf(variants.size, 5)) {
+                        if (results.size >= mNBest) break
+                        val altSurface = words.indices.joinToString("") { idx ->
+                            if (idx == i) variants[vIdx] else segmentSurfacesList[idx][0]
+                        }
+                        if (altSurface.isNotEmpty() && seenSurfaces.add(altSurface)) {
+                            val fullEntry = WordEntry(key, altSurface, path.posId, path.totalCost)
+                            val candidate = Candidate(altSurface, altSurface)
+                                .setType(if (learningDictInvolved) Candidate.Type.LEARNING else Candidate.Type.SYSTEM)
+                                .setEntry(fullEntry)
+                                .setViterbiPathNode(path)
+                            results.add(candidate)
+                        }
+                    }
+                }
+            }
         }
 
         return results
@@ -200,7 +228,7 @@ class ViterbiDecoder constructor(
             return
         }
 
-        for (path in finalPaths) {
+        for ((index, path) in finalPaths.take(mNBest).withIndex()) {
             var curr: PathNode? = path
             val words = ArrayList<PathNode>()
             while (curr != null && curr.prev != null) {
@@ -208,15 +236,25 @@ class ViterbiDecoder constructor(
                 curr = curr.prev
             }
 
-            val sb = StringBuilder()
-            for (w in words) {
+            val fullPhrase = words.joinToString("") { it.surface.orEmpty() }
+
+            val stage1Lattice = words.joinToString(" + ") { w ->
                 val posStr = mDictionary?.getPosString(w.posId) ?: w.posId.toString()
-                if (sb.isNotEmpty()) {
-                    sb.append(" ")
-                }
-                sb.append("${w.surface}(${posStr})")
+                val r = if (!w.reading.isNullOrEmpty()) w.reading else w.surface
+                "${r}[${posStr}]"
             }
-            println("[cost: ${path.totalCost}] ${sb.toString()}")
+
+            val stage2Surfaces = words.joinToString(" + ") { w ->
+                val posStr = mDictionary?.getPosString(w.posId) ?: w.posId.toString()
+                val r = if (!w.reading.isNullOrEmpty()) w.reading else w.surface
+                val candidates = if (w.isLearningWord()) listOf(w.surface.orEmpty()) else mDictionary?.getCandidateSurfaces(r, w.posId)?.ifEmpty { listOf(w.surface.orEmpty()) } ?: listOf(w.surface.orEmpty())
+                val altText = if (candidates.size > 1) "(${candidates.take(3).joinToString("/")})" else ""
+                "${w.surface}$altText[${posStr}]"
+            }
+
+            println("  [%2d] %-16s (Score: %d)".format(index + 1, fullPhrase, path.totalCost))
+            println("       └ Stage 1 Lattice: %s".format(stage1Lattice))
+            println("       └ Stage 2 Surface: %s".format(stage2Surfaces))
         }
     }
 
@@ -235,22 +273,28 @@ class ViterbiDecoder constructor(
         val list = ArrayList<WordEntry>()
         if (mDictionary != null) {
             val learningEntries = mDictionary.getLearningDictEntries(subKey)
-            val systemEntries = ArrayList(mDictionary.getSystemDictWordEntries(subKey))
+            val systemEntries = mDictionary.getSystemDictWordEntries(subKey)
 
-            systemEntries.sortWith(Comparator.comparingInt { e: WordEntry -> e.cost })
+            // Group system entries by posId to find min cost for Stage 1 Viterbi search
+            val groupMap = HashMap<Int, WordEntry>()
+            for (se in systemEntries) {
+                val existing = groupMap[se.posId]
+                if (existing == null || se.cost < existing.cost) {
+                    groupMap[se.posId] = se
+                }
+            }
 
             val learningKeys = HashSet<String>()
-
             for (le in learningEntries) {
                 learningKeys.add("${le.surface}_${le.posId}")
                 learningKeys.add(le.surface)
                 list.add(le)
             }
 
-            for (se in systemEntries) {
-                val keyWithPos = "${se.surface}_${se.posId}"
-                if (!learningKeys.contains(keyWithPos) && !learningKeys.contains(se.surface)) {
-                    list.add(se)
+            for (groupEntry in groupMap.values) {
+                val keyWithPos = "${groupEntry.surface}_${groupEntry.posId}"
+                if (!learningKeys.contains(keyWithPos) && !learningKeys.contains(groupEntry.surface)) {
+                    list.add(groupEntry)
                 }
             }
         }

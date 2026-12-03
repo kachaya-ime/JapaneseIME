@@ -1,24 +1,51 @@
 package io.github.kachaya.ime.dictionary
 
-import android.content.Context
-import android.util.Log
 import io.github.kachaya.ime.BuildConfig
 import java.util.Locale
 
 /**
  * システム辞書、学習辞書、および予測辞書を統合管理するファサード（Facade）クラスです。
+ * Pure Kotlin / JVM 互換 (Android 依存なし)
  */
-class Dictionary(context: Context?) {
+class Dictionary(context: Any? = null) {
 
     val systemDictionary: SystemDictionary = SystemDictionary(context)
     val learningDictionary: LearningDictionary = LearningDictionary(context)
     val predictionDictionary: PredictionDictionary = PredictionDictionary(context)
 
-    fun getContext(): Context? = systemDictionary.context
+    fun getContext(): Any? = systemDictionary.context
 
     private fun logI(msg: String) {
         if (BuildConfig.DEBUG) {
-            Log.i(javaClass.simpleName, msg)
+            try {
+                val logClass = Class.forName("android.util.Log")
+                val iMethod = logClass.getMethod("i", String::class.java, String::class.java)
+                iMethod.invoke(null, javaClass.simpleName, msg)
+            } catch (_: Throwable) {
+                println(msg)
+            }
+        }
+    }
+
+    companion object {
+        private fun createLearningDict(ctx: Any): LearningDictionary? {
+            return try {
+                val clazz = Class.forName("io.github.kachaya.ime.dictionary.LearningDictionary")
+                val ctor = clazz.getConstructor(Class.forName("android.content.Context"))
+                ctor.newInstance(ctx) as? LearningDictionary
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun createPredictionDict(ctx: Any): PredictionDictionary? {
+            return try {
+                val clazz = Class.forName("io.github.kachaya.ime.dictionary.PredictionDictionary")
+                val ctor = clazz.getConstructor(Class.forName("android.content.Context"))
+                ctor.newInstance(ctx) as? PredictionDictionary
+            } catch (_: Throwable) {
+                null
+            }
         }
     }
 
@@ -34,9 +61,9 @@ class Dictionary(context: Context?) {
             sysWordEntries = systemDictionary.getSystemDictWordEntries(key.lowercase(Locale.ENGLISH))
         }
 
-        var learningEntry = learningDictionary.getLearningDictEntry(key)
+        var learningEntry = learningDictionary?.getLearningDictEntry(key)
         if (learningEntry == null && key != key.lowercase(Locale.ENGLISH)) {
-            learningEntry = learningDictionary.getLearningDictEntry(key.lowercase(Locale.ENGLISH))
+            learningEntry = learningDictionary?.getLearningDictEntry(key.lowercase(Locale.ENGLISH))
         }
 
         val learningWordEntries = ArrayList<WordEntry>()
@@ -90,7 +117,7 @@ class Dictionary(context: Context?) {
             }
         }
 
-        val learningKeys = learningDictionary.findKeys(key, 5)
+        val learningKeys = learningDictionary?.findKeys(key, 5) ?: emptyList()
         var idx = 0
         for (s in learningKeys) {
             list.remove(s)
@@ -103,11 +130,11 @@ class Dictionary(context: Context?) {
      * 直前の確定単語に基づく予測候補（2単語接続学習）を取得します。
      */
     fun predictNextCandidates(prevWord: String?, prefix: String?, maxCount: Int): List<Candidate> {
-        return predictionDictionary.predictNextCandidates(prevWord, prefix, maxCount)
+        return predictionDictionary?.predictNextCandidates(prevWord, prefix, maxCount) ?: emptyList()
     }
 
     fun getPredictedSurfaceWords(prevWord: String?, maxCount: Int): List<String> {
-        return predictionDictionary.getPredictedSurfaceWords(prevWord, maxCount)
+        return predictionDictionary?.getPredictedSurfaceWords(prevWord, maxCount) ?: emptyList()
     }
 
     /**
@@ -122,20 +149,20 @@ class Dictionary(context: Context?) {
         nextPosId: Int? = null,
         nextCost: Int? = null
     ) {
-        predictionDictionary.learnTransition(prevWord, nextWord, prevReading, prevPosId, nextReading, nextPosId, nextCost)
+        predictionDictionary?.learnTransition(prevWord, nextWord, prevReading, prevPosId, nextReading, nextPosId, nextCost)
     }
 
     fun getLearningDictionaryName(): String {
-        return learningDictionary.getLearningDictionaryName()
+        return learningDictionary?.getLearningDictionaryName() ?: "LearningDictionary"
     }
 
     fun clearLearningDictionary() {
-        learningDictionary.clearLearningDictionary()
-        predictionDictionary.clearPredictionData()
+        learningDictionary?.clearLearningDictionary()
+        predictionDictionary?.clearPredictionData()
     }
 
     fun reloadLearningDictionary() {
-        learningDictionary.reloadLearningDictionary()
+        learningDictionary?.reloadLearningDictionary()
     }
 
     fun getSystemDictCandidates(key: String?): List<String> {
@@ -151,7 +178,7 @@ class Dictionary(context: Context?) {
     }
 
     fun getLearningDictEntries(key: String?): List<WordEntry> {
-        return learningDictionary.getLearningDictEntries(key)
+        return learningDictionary?.getLearningDictEntries(key) ?: emptyList()
     }
 
     fun findSystemDictId(key: String?, surface: String?): Int {
@@ -163,26 +190,30 @@ class Dictionary(context: Context?) {
     }
 
     fun exportLearningDictionary(): List<String> {
-        return learningDictionary.exportLearningDictionary()
+        return learningDictionary?.exportLearningDictionary() ?: emptyList()
     }
 
     fun getAllLearningRecords(): List<LearningDictionary.Record> {
-        return learningDictionary.getAllRecords()
+        return learningDictionary?.getAllRecords() ?: emptyList()
     }
 
     fun getPosString(posId: Int): String {
         return systemDictionary.getPosString(posId)
     }
 
+    fun getCandidateSurfaces(key: String?, posId: Int): List<String> {
+        return systemDictionary.getCandidateSurfaces(key, posId)
+    }
+
     fun importLearningDictionary(entries: List<String>) {
-        learningDictionary.importLearningDictionary(entries)
+        learningDictionary?.importLearningDictionary(entries)
     }
 
     fun addEntry(key: String, valStr: String, posId: Int, cost: Int) {
         var minCost = if (cost > 0) cost else 500
 
         val sysEntries = systemDictionary.getSystemDictEntries(key)
-        val learningEntry = learningDictionary.getLearningDictEntry(key)
+        val learningEntry = learningDictionary?.getLearningDictEntry(key)
 
         var foundMatchPos = false
 
@@ -224,15 +255,15 @@ class Dictionary(context: Context?) {
         }
 
         val learnedCost = Math.max(0, minCost - 1)
-        learningDictionary.addEntry(key, valStr, posId, learnedCost)
+        learningDictionary?.addEntry(key, valStr, posId, learnedCost)
     }
 
     fun removeEntry(key: String, valStr: String) {
-        learningDictionary.removeEntry(key, valStr)
+        learningDictionary?.removeEntry(key, valStr)
     }
 
     fun deleteEntry(key: String) {
-        learningDictionary.deleteEntry(key)
+        learningDictionary?.deleteEntry(key)
     }
 
     fun commitChanges() {
@@ -240,8 +271,8 @@ class Dictionary(context: Context?) {
 
     fun close() {
         systemDictionary.close()
-        learningDictionary.close()
-        predictionDictionary.close()
+        learningDictionary?.close()
+        predictionDictionary?.close()
     }
 
     open class Entry(entries: MutableList<LearningDictionary.LearningDictEntry>?) : LearningDictionary.Entry(entries)
