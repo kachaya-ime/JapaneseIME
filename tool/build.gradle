@@ -176,3 +176,85 @@ tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
+
+// ============================================================================
+// Rust Tools Tasks (ponzu)
+// ============================================================================
+
+tasks.register('cargoBuild', Exec) {
+    group = 'rust'
+    description = 'Builds all Rust tools (ponzu) in release mode'
+    workingDir = rootProject.projectDir
+    commandLine 'cargo', 'build', '--release'
+}
+
+tasks.register('cargoBuildDebug', Exec) {
+    group = 'rust'
+    description = 'Builds all Rust tools (ponzu) in debug mode'
+    workingDir = rootProject.projectDir
+    commandLine 'cargo', 'build'
+}
+
+tasks.register('cargoTest', Exec) {
+    group = 'rust'
+    description = 'Runs Cargo unit and integration tests for Rust implementation'
+    workingDir = rootProject.projectDir
+    commandLine 'cargo', 'test'
+}
+
+tasks.register('runRustDictBuilder', Exec) {
+    group = 'rust'
+    description = 'Runs the Rust dictionary builder tool (build_dictionary)'
+    workingDir = rootProject.projectDir
+
+    def cmdArgs = ['cargo', 'run', '--release', '--bin', 'build_dictionary']
+    def rustArgs = []
+    if (project.hasProperty('count')) {
+        rustArgs.addAll(['-c', project.property('count').toString()])
+    }
+    if (project.hasProperty('mode')) {
+        rustArgs.addAll(['-m', project.property('mode').toString()])
+    }
+    if (project.hasProperty('dict')) {
+        rustArgs.addAll(['-d', project.property('dict').toString()])
+    }
+    if (project.hasProperty('exportOnly') && project.property('exportOnly').toString().toBoolean()) {
+        rustArgs.add('--export-only')
+    }
+    if (!rustArgs.isEmpty()) {
+        cmdArgs.add('--')
+        cmdArgs.addAll(rustArgs)
+    }
+    commandLine cmdArgs
+}
+
+tasks.register('runRustDemoEngine', Exec) {
+    group = 'rust'
+    description = 'Runs the Rust interactive Viterbi engine demo (demo_engine)'
+    workingDir = rootProject.projectDir
+
+    def cmdArgs = ['cargo', 'run', '--release', '--bin', 'demo_engine']
+    if (project.hasProperty('dbFile')) {
+        cmdArgs.addAll(['--', '--db-file', project.property('dbFile').toString()])
+    }
+    commandLine cmdArgs
+}
+
+tasks.register('runRustExportTsv', Exec) {
+    group = 'rust'
+    description = 'Runs the Rust dictionary TSV exporter (export_dictionary_tsv)'
+    workingDir = rootProject.projectDir
+
+    def cmdArgs = ['cargo', 'run', '--release', '--bin', 'export_dictionary_tsv']
+    if (project.hasProperty('dbFile') || project.hasProperty('outdir')) {
+        cmdArgs.add('--')
+        if (project.hasProperty('dbFile')) {
+            cmdArgs.addAll(['--db-file', project.property('dbFile').toString()])
+        }
+        if (project.hasProperty('outdir')) {
+            cmdArgs.addAll(['--outdir', project.property('outdir').toString()])
+        }
+    }
+    commandLine cmdArgs
+}
+

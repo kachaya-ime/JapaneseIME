@@ -1,0 +1,18 @@
+[package]
+name = "ponzu"
+version = "1.0.0"
+edition = "2024"
+default-run = "demo_engine"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+lzma-rust2 = { version = "0.26.0", features = ["xz"] }
+rayon = "1.12.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+sudachi = { git = "https://github.com/WorksApplications/sudachi.rs.git", tag = "v0.7.0" }
+ureq = "3.5.2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

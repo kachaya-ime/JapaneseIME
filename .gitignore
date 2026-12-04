@@ -36,3 +36,9 @@ google-services.json
 /data/*
 !/data/prepare.bat
 /.artifacts/
+
+# Rust / Cargo
+/target/
+/output/
+/cache/
+**/*.rs.bk
