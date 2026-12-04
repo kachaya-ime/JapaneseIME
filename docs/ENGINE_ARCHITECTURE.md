@@ -115,52 +115,44 @@ JapaneseIME アセット構造 (app/src/main/assets/dictionary/)
 
 ---
 
-## 5. 🛠️ 統合辞書ビルドパイプライン (`:tool:runDictBuilder`)
+## 5. 🛠️ 統合辞書ビルドパイプライン (`ponzu` / `build_dictionary`)
 
-`:tool` モジュールの `DictBuilder` により、以下の全 3 ステップが 1 コマンドで全自動実行されます：
+Rust 製超高速辞書ビルドツール (`ponzu` / `build_dictionary`) により、以下の全 3 ステップが 1 コマンドで全自動実行されます：
 
 ```cmd
-# 統合パイプラインの一括実行
-.\gradlew.bat :tool:runDictBuilder -PmaxCorpusLines=100000
+# 統合パイプラインの一括実行 (Rust版)
+.\gradlew.bat :tool:runRustDictBuilder -Pcount=100000
+
+# または直接 Cargo を使用
+cargo run --release --bin build_dictionary -- -c 100000 -m C
 ```
 
-1. **`STEP 1: TSV 辞書生成 (SudachiDictTsvBuilder)`**:
-   - Sudachi V1 生 CSV（`small_lex`, `core_lex`, `notcore_lex`）および UniDic 2.1.2 の `left-id.def` をダウンロード・マージ。
-   - 不要品詞・長大複合語・フルネーム・誤った送り仮名を自動フィルタリングし、`work/sudachi_dict_v1.tsv` および `work/pos-id.def` を生成。
-2. **`STEP 2: コーパス生起コスト再計算 (Cc100CostCalculator)`**:
-   - `downloads/ja.txt.xz` をリアルタイム展開ストリーミング読み込み。
+1. **`STEP 1: TSV 辞書生成`**:
+   - Sudachi V1 生 CSV（`small_lex`, `core_lex`, `notcore_lex`）および UniDic 2.1.2 の `left-id.def` を自動ダウンロード・マージ。
+   - 不要品詞・長大複合語・フルネーム・誤った送り仮脈を自動フィルタリングし、`work/sudachi_dict_v1.tsv` および `work/pos-id.def` を生成。
+2. **`STEP 2: コーパス生起コスト再計算`**:
+   - `downloads/ja.txt.xz` をマルチスレッド並列・ストリーミング展開読み込み。
    - 各単語の出現確率からコスト $C(r, p)$ を再計算し、低コスト順にソートして `work/sudachi_dict_v1.tsv` を更新。
-3. **`STEP 3: SQLite DB コンパイル & アセット配備 (DictBuilder)`**:
+3. **`STEP 3: SQLite DB コンパイル & アセット配備`**:
    - `system_dict.db` をコンパイルし、アセット zip (`system_dict.db.zip`)、SHA-256 チェックサム (`dict_checksum.txt`)、および `pos_id.bin` を `:app` アセット領域へ自動配備。
 
 ---
 
-## 6. 🌐 Pure Kotlin マルチプラットフォーム設計 (Android 依存の排他)
+## 6. 🌐 PC 上での超高速単体テスト & インタラクティブデモ (`demo_engine`)
 
-本変換エンジンのコア機能（`ViterbiDecoder`, `SystemDictionary`, `Dictionary`, `Candidate`, `WordEntry`）は、**Android 固有のフレームワーククラス（`import android.*`）に一切依存しない 100% Pure Kotlin** として設計されています。
+本変換エンジンのプロトタイプおよび辞書構築機能は、Rust 上で超高速に実行・検証できます。
 
-### ① アセンブリ分離構造
-- **コアエンジン (`io.github.kachaya.ime.viterbi.*`, `io.github.kachaya.ime.dictionary.*`)**:
-  `android.util.Log` や `android.content.Context` などの Android SDK 依存を一切排他。
-- **データアクセスフォールバック**:
-  - Android 実行時: Android ネイティブ SQLite（`android.database.sqlite`）を動的リフレクション呼び出し。
-  - Desktop PC 実行時: `org.xerial:sqlite-jdbc` を用いて直接 `work/system_dict.db` へ JDBC 接続。
-- **UI / キーボードレイヤー分離**:
-  `Candidate.kt` や `WordEntry.kt` などのデータモデルから `SpannableStringBuilder` や `View` 参照を排除し、純粋なドメインモデルとして分離。
+### ① 高速かつ高精度な PC 単体テスト
+`cargo test` または `.\gradlew.bat :tool:cargoTest` を実行するだけで、エミュレータなしで 2 Stage Viterbi 変換ロジック、品詞定義、辞書ビルド・エクスポートパイプライン全体を数秒でテスト・検証可能です。
 
-### ② 成果とメリット
-1. **スタブ（Stub）コード不使用**:
-   PC 上でエンジンを駆動・テストする際、`android.jar` や仮のスタブクラスファイルを一切必要としません。
-2. **高速かつ高精度な PC 単体テスト**:
-   `.\gradlew.bat :tool:runViterbiEngineTest` を実行するだけで、エミュレータなしでアプリ本番の `ViterbiDecoder` と `SystemDictionary` が PC 上で直接約 1ms で駆動・テスト可能です。
-3. **将来のクロスプラットフォーム拡張性**:
-   Kotlin Multiplatform (KMP) やサーバーサイド、他 OS への移植がそのまま可能な高い独立性を備えています。
+### ② インタラクティブ・エンジンデモ (`demo_engine`)
+`.\gradlew.bat :tool:runRustDemoEngine`（または `cargo run --release --bin demo_engine`）を実行すると、PC 端末コンソール上で直接変換挙動を確認・追跡できます。
 
 ---
 
 ## 7. 🪵 2 段階ツリー型デバッグログフォーマット
 
-Logcat（Android 実機）および PC 端末コンソール（`ViterbiEngineTest`）の双方において、2 段階変換の内部挙動（文法パスと表記ぶら下げ）を視覚的に追跡できる統一ログを出力します：
+Logcat（Android 実機）および PC 端末コンソール（`demo_engine`）の双方において、2 段階変換の内部挙動（文法パスと表記ぶら下げ）を視覚的に追跡できる統一ログを出力します：
 
 ```text
   [ 1] 私の名前はなかのです       (Score: 66415)
