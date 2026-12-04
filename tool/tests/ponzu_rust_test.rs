@@ -56,13 +56,37 @@ fn test_pos_rules_and_auxiliary_grouping() {
     assert!(word_entry_rejection_reason("ワ", "わ", "助詞-係助詞").is_some());
 }
 
+fn find_existing_file(path_str: &str) -> Option<PathBuf> {
+    let p = Path::new(path_str);
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    let parent_p = Path::new("..").join(path_str);
+    if parent_p.is_file() {
+        return Some(parent_p);
+    }
+    None
+}
+
+fn find_existing_dir(path_str: &str) -> PathBuf {
+    let p = Path::new(path_str);
+    if p.is_dir() {
+        return p.to_path_buf();
+    }
+    let parent_p = Path::new("..").join(path_str);
+    if parent_p.is_dir() {
+        return parent_p;
+    }
+    p.to_path_buf()
+}
+
 #[test]
 fn test_left_id_pos_table_matches_157() {
-    let left_id_path = Path::new("downloads/left-id.def");
-    if !left_id_path.is_file() {
-        return;
-    }
-    let table = load_left_id_pos_table(left_id_path).expect("load left-id.def");
+    let left_id_path = match find_existing_file("downloads/left-id.def") {
+        Some(p) => p,
+        None => return,
+    };
+    let table = load_left_id_pos_table(&left_id_path).expect("load left-id.def");
     assert_eq!(table.pos_to_new_id.len(), 157);
     assert_eq!(table.id_to_pos.get(&0).map(String::as_str), Some("BOS/EOS"));
     assert!(table.pos_to_new_id.contains_key("記号"));
@@ -73,10 +97,10 @@ fn test_left_id_pos_table_matches_157() {
 
 #[test]
 fn test_end_to_end_build_export_and_convert() {
-    let left_id_path = Path::new("downloads/left-id.def");
-    if !left_id_path.is_file() {
-        return;
-    }
+    let left_id_path = match find_existing_file("downloads/left-id.def") {
+        Some(p) => p,
+        None => return,
+    };
 
     let tmp_dir = std::env::temp_dir().join(format!("ponzu_rs_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -85,6 +109,7 @@ fn test_end_to_end_build_export_and_convert() {
     let out_dir = tmp_dir.join("output");
     let cache_dir = tmp_dir.join("cache");
     let db_file = tmp_dir.join("temp.db");
+    let download_dir = find_existing_dir("downloads");
 
     let args = BuildDictionaryArgs {
         count: 200,
@@ -95,7 +120,8 @@ fn test_end_to_end_build_export_and_convert() {
         coverage: 0.8,
         export_only: false,
         outdir: out_dir.clone(),
-        download_dir: PathBuf::from("downloads"),
+        assets_dir: out_dir.clone(),
+        download_dir,
         cache_dir,
         db_file,
         show_pos_list: false,
@@ -106,7 +132,7 @@ fn test_end_to_end_build_export_and_convert() {
         .expect("stats");
     assert_eq!(stats.pos_count, 157);
 
-    let ime_db = out_dir.join("ime_dictionary.db");
+    let ime_db = out_dir.join("system_dict.db");
     assert!(ime_db.is_file());
 
     let tsv_stats = export_tsvs(&ime_db, &out_dir).expect("export_tsvs");
@@ -133,11 +159,13 @@ fn test_end_to_end_build_export_and_convert() {
 
 #[test]
 fn test_load_existing_database_if_present() {
-    let existing_db = Path::new("output/ime_dictionary.db");
-    if !existing_db.is_file() {
-        return;
-    }
-    let engine = KanaKanjiEngine::load(existing_db).expect("load existing db");
+    let existing_db = match find_existing_file("app/src/main/assets/dictionary/system_dict.db")
+        .or_else(|| find_existing_file("output/ime_dictionary.db"))
+    {
+        Some(p) => p,
+        None => return,
+    };
+    let engine = KanaKanjiEngine::load(&existing_db).expect("load existing db");
     let res = engine.convert("よろしくおねがいします", 3);
     assert!(!res.is_empty());
     assert_eq!(res[0].phrase, "よろしくお願いします");

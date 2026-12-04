@@ -57,10 +57,10 @@ pub struct KanaKanjiEngine {
 impl KanaKanjiEngine {
     pub fn load(db_path: impl AsRef<Path>) -> Result<Self, DynError> {
         let db_path = db_path.as_ref().to_path_buf();
-        println!("=== かな漢字変換エンジン 辞書ロード中 ===");
+        println!("=== Loading Kana-Kanji Engine Dictionary ===");
         if !db_path.is_file() {
             return Err(
-                format!("IME用SQLiteデータベースが見つかりません: {}", db_path.display()).into(),
+                format!("IME SQLite DB not found: {}", db_path.display()).into(),
             );
         }
 
@@ -222,21 +222,21 @@ impl KanaKanjiEngine {
         }
 
         println!(
-            "・単語辞書: {} 読み / Viterbi状態: {} / {} 表記",
+            " - Word Dict: {} readings / Viterbi States: {} / {} surfaces",
             format_commas(viterbi_dict.len() as i64),
             format_commas(surface_dict.len() as i64),
             format_commas(surface_count as i64)
         );
         println!(
-            "・品詞接続1次元マトリクス: 次元数={}, 要素数={}",
+            " - POS Transition 1D Matrix: dimension={}, elements={}",
             num_pos,
             format_commas(transition_count as i64)
         );
         println!(
-            "・語句連接（次単語予測）: {} パターン",
+            " - Word Transitions (Next Word Prediction): {} patterns",
             format_commas(word_transition_count as i64)
         );
-        println!("=== ロード完了 ===\n");
+        println!("=== Dictionary Loaded ===\n");
 
         Ok(Self {
             db_path,
@@ -420,22 +420,22 @@ pub fn run_interactive_demo(db_path: impl AsRef<Path>) -> Result<(), DynError> {
     let engine = KanaKanjiEngine::load(db_path)?;
 
     println!("==================================================================");
-    println!("■ かな漢字変換 ＆ 次単語予測エンジン プロトタイプ デモ (Rust)");
-    println!("・ひらがなを入力すると、Viterbiアルゴリズムで変換候補を表示します。");
-    println!("・変換候補の番号を選んで確定すると、その語句に続く予測候補を表示します。");
-    println!("・終了したい場合は 'q' または Ctrl+C を入力してください。");
+    println!("[+] Kana-Kanji & Next Word Prediction Engine Demo (Rust)");
+    println!(" - Enter Hiragana to convert using Viterbi algorithm.");
+    println!(" - Select candidate number to commit and show next-word predictions.");
+    println!(" - Enter 'q' or Ctrl+C to quit.");
     println!("==================================================================\n");
 
     let sample_queries = [
         "よろしくおねがいします",
         "いつもおせわになっております",
-        "きょうはいいてんきですね",
+        "きょうはいいてnきですね",
         "じんこうちのうのはってん",
         "ないようをかくにんしてください",
     ];
-    println!("【試しやすい入力例】");
+    println!("[Sample Inputs]");
     for sq in sample_queries {
-        println!("  ・{sq}");
+        println!("  - {sq}");
     }
     println!();
 
@@ -444,28 +444,28 @@ pub fn run_interactive_demo(db_path: impl AsRef<Path>) -> Result<(), DynError> {
     let mut stdout = io::stdout();
 
     loop {
-        print!("ひらがなを入力してください > ");
+        print!("Enter Hiragana > ");
         stdout.flush()?;
-        let Some(line_res) = lines.next() else {
-            println!("\n終了します。");
+        let Some(sel_res) = lines.next() else {
+            println!("\nExiting.");
             break;
         };
-        let query = line_res?.trim().to_string();
+        let query = sel_res?.trim().to_string();
         if query.is_empty() {
             continue;
         }
         if matches!(query.to_ascii_lowercase().as_str(), "q" | "quit" | "exit") {
-            println!("終了します。");
+            println!("Exiting.");
             break;
         }
 
         let results = engine.convert(&query, 5);
         if results.is_empty() {
-            println!("  （変換候補が見つかりませんでした）\n");
+            println!("  (No conversion candidates found)\n");
             continue;
         }
 
-        println!("\n--- 変換候補（品詞ベース Viterbi N-best ＋ 各セグメントの表記ぶら下げ） ---");
+        println!("\n--- Conversion Candidates (POS Viterbi N-best + Candidate Attachment) ---");
         for (idx, cand) in results.iter().enumerate() {
             let details: Vec<String> = cand
                 .segments
@@ -482,7 +482,7 @@ pub fn run_interactive_demo(db_path: impl AsRef<Path>) -> Result<(), DynError> {
                 })
                 .collect();
             println!(
-                "  [{}] {}  (スコア: {}, セグメント構造: {})",
+                "  [{}] {}  (Score: {}, Segments: {})",
                 idx + 1,
                 cand.phrase,
                 cand.cost,
@@ -492,7 +492,7 @@ pub fn run_interactive_demo(db_path: impl AsRef<Path>) -> Result<(), DynError> {
 
         let mut chosen_word = String::new();
         loop {
-            print!("\n確定する候補の番号を入力 [1-5] (そのまま次へ: Enter, キャンセル: c) > ");
+            print!("\nSelect candidate [1-5] (Enter for #1, c to cancel) > ");
             stdout.flush()?;
             let Some(sel_res) = lines.next() else {
                 break;
@@ -501,14 +501,14 @@ pub fn run_interactive_demo(db_path: impl AsRef<Path>) -> Result<(), DynError> {
             if sel.is_empty() || sel == "1" {
                 let chosen = &results[0];
                 chosen_word = chosen.segments.last().unwrap().surface.clone();
-                println!(" -> 『{}』を確定しました。", chosen.phrase);
+                println!(" -> Committed: \"{}\"", chosen.phrase);
                 break;
             } else if matches!(sel.as_str(), "2" | "3" | "4" | "5") {
                 let idx_num = sel.parse::<usize>().unwrap() - 1;
                 if idx_num < results.len() {
                     let chosen = &results[idx_num];
                     chosen_word = chosen.segments.last().unwrap().surface.clone();
-                    println!(" -> 『{}』を確定しました。", chosen.phrase);
+                    println!(" -> Committed: \"{}\"", chosen.phrase);
                     break;
                 }
             } else if sel.eq_ignore_ascii_case("c") {
@@ -516,14 +516,14 @@ pub fn run_interactive_demo(db_path: impl AsRef<Path>) -> Result<(), DynError> {
                 break;
             } else {
                 chosen_word = sel;
-                println!(" -> 『{chosen_word}』を確定対象とします。");
+                println!(" -> Selected context: \"{chosen_word}\"");
                 break;
             }
         }
 
         if !chosen_word.is_empty() {
             let predictions = engine.predict_next(&chosen_word, 8);
-            println!("\n▼ 『{chosen_word}』に続く予測入力候補（次単語 bi-gram）");
+            println!("\n> Next Word Predictions for \"{chosen_word}\" (Bigram)");
             if !predictions.is_empty() {
                 for (rank, pred) in predictions.iter().enumerate() {
                     let reading_disp = if !pred.next_reading.is_empty() {
@@ -540,7 +540,7 @@ pub fn run_interactive_demo(db_path: impl AsRef<Path>) -> Result<(), DynError> {
                     );
                 }
             } else {
-                println!("    （続く高頻度の予測候補はありません）");
+                println!("    (No next-word predictions found)");
             }
         }
         println!("\n{}\n", "-".repeat(60));

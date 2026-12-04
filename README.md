@@ -78,33 +78,22 @@
 
 ### Rust 版高速ツールキット (`ponzu`)
 
-Windows / PC 上で高速動作する Rust 実装の辞書構築および変換デモツールです。
+`tool` ディレクトリ内に配置された Windows / PC 上で高速動作する Rust 実装の辞書構築および変換デモツールです。
+生成された辞書 DB（`system_dict.db`）および配備用ファイルは `app/src/main/assets/dictionary/` に出力されます。
 
 ```cmd
-# Rust ツールのリリースビルド
+# Gradle 経由でのビルド・テスト・実行
 .\gradlew.bat :tool:cargoBuild
-# または直接 Cargo を使用
-cargo build --release
-
-# Rust テストの実行
 .\gradlew.bat :tool:cargoTest
-# または直接 Cargo を使用
-cargo test
-
-# Rust 版 辞書構築ツールの実行
-.\gradlew.bat :tool:runRustDictBuilder -Pcount=10000 -Pmode=C
-# または直接 Cargo を使用
-cargo run --release --bin build_dictionary -- -c 10000 -m C
-
-# Rust 版 かな漢字変換＆予測エンジンの対話的デモの実行
 .\gradlew.bat :tool:runRustDemoEngine
-# または直接 Cargo を使用
-cargo run --release --bin demo_engine
+.\gradlew.bat :tool:runRustDictBuilder -Pcount=10000 -Pmode=C
 
-# Rust 版 SQLite 辞書 TSV エクスポートツールの実行
-.\gradlew.bat :tool:runRustExportTsv
-# または直接 Cargo を使用
-cargo run --release --bin export_dictionary_tsv
+# または Cargo を使用する場合 (tool ディレクトリ内で実行)
+cd tool
+cargo build --release
+cargo test
+cargo run --release --bin demo_engine
+cargo run --release --bin build_dictionary -- --outdir ../app/src/main/assets/dictionary -c 10000 -m C
 ```
 
 ---

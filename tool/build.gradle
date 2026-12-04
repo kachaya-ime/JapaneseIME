@@ -2,6 +2,12 @@ plugins {
     id 'base'
 }
 
+tasks.withType(Exec).configureEach {
+    environment 'PYTHONIOENCODING', 'utf-8'
+    environment 'LANG', 'en_US.UTF-8'
+    environment 'LC_ALL', 'en_US.UTF-8'
+}
+
 // ============================================================================
 // Rust Tools Tasks (ponzu)
 // ============================================================================
@@ -9,31 +15,42 @@ plugins {
 tasks.register('cargoBuild', Exec) {
     group = 'rust'
     description = 'Builds all Rust tools (ponzu) in release mode'
-    workingDir = rootProject.projectDir
+    workingDir = projectDir
     commandLine 'cargo', 'build', '--release'
 }
 
 tasks.register('cargoBuildDebug', Exec) {
     group = 'rust'
     description = 'Builds all Rust tools (ponzu) in debug mode'
-    workingDir = rootProject.projectDir
+    workingDir = projectDir
     commandLine 'cargo', 'build'
 }
 
 tasks.register('cargoTest', Exec) {
     group = 'rust'
     description = 'Runs Cargo unit and integration tests for Rust implementation'
-    workingDir = rootProject.projectDir
+    workingDir = projectDir
     commandLine 'cargo', 'test'
 }
 
 tasks.register('runRustDictBuilder', Exec) {
     group = 'rust'
     description = 'Runs the Rust dictionary builder tool (build_dictionary)'
-    workingDir = rootProject.projectDir
+    workingDir = projectDir
 
     def cmdArgs = ['cargo', 'run', '--release', '--bin', 'build_dictionary']
     def rustArgs = []
+
+    // Project root relative paths
+    def rootDir = rootProject.projectDir.absolutePath.replace('\\', '/')
+    def defaultOutDir = project.hasProperty('outdir') ? project.property('outdir').toString() : "${rootDir}/output"
+    def defaultAssetsDir = project.hasProperty('assetsDir') ? project.property('assetsDir').toString() : "${rootDir}/app/src/main/assets/dictionary"
+
+    rustArgs.addAll(['--outdir', defaultOutDir])
+    rustArgs.addAll(['--assets-dir', defaultAssetsDir])
+    rustArgs.addAll(['--download-dir', "${rootDir}/downloads"])
+    rustArgs.addAll(['--cache-dir', "${rootDir}/cache"])
+
     if (project.hasProperty('count')) {
         rustArgs.addAll(['-c', project.property('count').toString()])
     } else if (project.hasProperty('maxCorpusLines')) {
@@ -48,40 +65,34 @@ tasks.register('runRustDictBuilder', Exec) {
     if (project.hasProperty('exportOnly') && project.property('exportOnly').toString().toBoolean()) {
         rustArgs.add('--export-only')
     }
-    if (!rustArgs.isEmpty()) {
-        cmdArgs.add('--')
-        cmdArgs.addAll(rustArgs)
-    }
+
+    cmdArgs.add('--')
+    cmdArgs.addAll(rustArgs)
     commandLine cmdArgs
 }
 
 tasks.register('runRustDemoEngine', Exec) {
     group = 'rust'
     description = 'Runs the Rust interactive Viterbi engine demo (demo_engine)'
-    workingDir = rootProject.projectDir
+    workingDir = projectDir
 
-    def cmdArgs = ['cargo', 'run', '--release', '--bin', 'demo_engine']
-    if (project.hasProperty('dbFile')) {
-        cmdArgs.addAll(['--', '--db-file', project.property('dbFile').toString()])
-    }
+    def rootDir = rootProject.projectDir.absolutePath.replace('\\', '/')
+    def dbFile = project.hasProperty('dbFile') ? project.property('dbFile').toString() : "${rootDir}/output/system_dict.db"
+
+    def cmdArgs = ['cargo', 'run', '--release', '--bin', 'demo_engine', '--', '--db-file', dbFile]
     commandLine cmdArgs
 }
 
 tasks.register('runRustExportTsv', Exec) {
     group = 'rust'
     description = 'Runs the Rust dictionary TSV exporter (export_dictionary_tsv)'
-    workingDir = rootProject.projectDir
+    workingDir = projectDir
 
-    def cmdArgs = ['cargo', 'run', '--release', '--bin', 'export_dictionary_tsv']
-    if (project.hasProperty('dbFile') || project.hasProperty('outdir')) {
-        cmdArgs.add('--')
-        if (project.hasProperty('dbFile')) {
-            cmdArgs.addAll(['--db-file', project.property('dbFile').toString()])
-        }
-        if (project.hasProperty('outdir')) {
-            cmdArgs.addAll(['--outdir', project.property('outdir').toString()])
-        }
-    }
+    def rootDir = rootProject.projectDir.absolutePath.replace('\\', '/')
+    def dbFile = project.hasProperty('dbFile') ? project.property('dbFile').toString() : "${rootDir}/output/system_dict.db"
+    def outdir = project.hasProperty('outdir') ? project.property('outdir').toString() : "${rootDir}/output"
+
+    def cmdArgs = ['cargo', 'run', '--release', '--bin', 'export_dictionary_tsv', '--', '--db-file', dbFile, '--outdir', outdir]
     commandLine cmdArgs
 }
 

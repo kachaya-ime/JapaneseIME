@@ -39,6 +39,7 @@ google-services.json
 
 # Rust / Cargo
 /target/
+/tool/target/
 /output/
 /cache/
 **/*.rs.bk

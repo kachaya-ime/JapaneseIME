@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -26,7 +26,7 @@ type DynError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "build_dictionary",
-    about = "CC100から1回のコーパス走査で全辞書・品詞接続表・次単語予測テーブル（SQLite統合版）を一括生成するツール"
+    about = "Build integrated SQLite dictionary DB from CC100 corpus in a single pass"
 )]
 pub struct BuildDictionaryArgs {
     /// 解析する段落数
@@ -60,6 +60,10 @@ pub struct BuildDictionaryArgs {
     /// 成果物出力ディレクトリ
     #[arg(long = "outdir", default_value = "output")]
     pub outdir: PathBuf,
+
+    /// アセット配備先ディレクトリ
+    #[arg(long = "assets-dir", default_value = "app/src/main/assets/dictionary")]
+    pub assets_dir: PathBuf,
 
     /// ダウンロード/コーパス保存先
     #[arg(long = "download-dir", default_value = "downloads")]
@@ -216,7 +220,7 @@ pub fn resolve_sudachi_dict_path(
     if !zip_path.is_file() || fs::metadata(&zip_path)?.len() == 0 {
         let mut last_err: Option<DynError> = None;
         for url in &urls {
-            println!("Sudachi辞書をダウンロード中: {} -> {}", url, zip_path.display());
+            println!("Downloading Sudachi Dictionary: {} -> {}", url, zip_path.display());
             match download_file(url, &zip_path, "Mozilla/5.0 (PonzuIME/1.0)") {
                 Ok(()) => {
                     last_err = None;
@@ -1084,7 +1088,7 @@ where
     };
 
     if cache_file.is_file() && fs::metadata(cache_file)?.len() > 0 {
-        println!("  コーパスソース: キャッシュテキスト ({})", cache_file.display());
+        println!("  Corpus Source: Cache Text ({})", cache_file.display());
         let text = fs::read_to_string(cache_file)?;
         for part in text.split("\n\n") {
             let clean = part.trim();
@@ -1098,7 +1102,7 @@ where
         }
         emit_if_ready(&mut accumulated, &mut total_yielded, &mut on_batch, true)?;
     } else if let Some(xz_path) = local_xz {
-        println!("  コーパスソース: ローカルアーカイブ ({})", xz_path.display());
+        println!("  Corpus Source: Local Archive ({})", xz_path.display());
         let file = File::open(xz_path)?;
         let xz_reader = XzReader::new(BufReader::with_capacity(1024 * 1024, file), true);
         let mut reader = BufReader::with_capacity(1024 * 1024, xz_reader);
@@ -1134,7 +1138,7 @@ where
         }
         emit_if_ready(&mut accumulated, &mut total_yielded, &mut on_batch, true)?;
     } else {
-        println!("  コーパスソース: Webストリーミング ({CC100_JA_URL})");
+        println!("  Corpus Source: Web Streaming ({CC100_JA_URL})");
         let http_reader = open_http_reader(CC100_JA_URL, "Mozilla/5.0 (CC100Batch/1.0)")?;
         let xz_reader = XzReader::new(BufReader::with_capacity(1024 * 1024, http_reader), true);
         let mut reader = BufReader::with_capacity(1024 * 1024, xz_reader);
@@ -1205,11 +1209,11 @@ pub fn run_build_dictionary(args: &BuildDictionaryArgs) -> Result<Option<ImeDbSt
 
     if args.show_pos_list {
         println!(
-            "■ left-id.def ({}) 定義数: {} ID",
+            "[+] left-id.def ({}) count: {} IDs",
             left_id_path.display(),
             format_commas(pos_table.left_id_map.len() as i64)
         );
-        println!("■ 集約後の品詞ID数: {} (BOS/EOS=0)", pos_table.pos_to_new_id.len());
+        println!("[+] Aggregated POS ID count: {} (BOS/EOS=0)", pos_table.pos_to_new_id.len());
         for pid in 0..pos_table.id_to_pos.len() {
             println!("  {:3}\t{}", pid, pos_table.id_to_pos[&(pid as i32)]);
         }
@@ -1219,34 +1223,34 @@ pub fn run_build_dictionary(args: &BuildDictionaryArgs) -> Result<Option<ImeDbSt
     let split_mode = parse_split_mode(&args.mode)?;
     let dict_type = args.dict.to_ascii_lowercase();
     if !matches!(dict_type.as_str(), "small" | "core" | "full") {
-        return Err(format!("不正な辞書種別です: {}", args.dict).into());
+        return Err(format!("Invalid dictionary type: {}", args.dict).into());
     }
     let resolved_dict_path =
         resolve_sudachi_dict_path(&dict_type, args.dict_path.as_deref(), &args.download_dir)?;
-    let ime_db_path = args.outdir.join("ime_dictionary.db");
+    let ime_db_path = args.outdir.join("system_dict.db");
 
     let abs_left_id = fs::canonicalize(&left_id_path).unwrap_or_else(|_| left_id_path.clone());
     let abs_dict = fs::canonicalize(&resolved_dict_path).unwrap_or_else(|_| resolved_dict_path.clone());
 
     println!("{}", "=".repeat(70));
-    println!("■ Ponzu IME 辞書統合生成バッチ (Rust / build_dictionary)");
-    println!("・目標段落数    : {} 段落", format_commas(args.count as i64));
+    println!("[+] Ponzu IME Dictionary Builder (Rust / build_dictionary)");
+    println!(" - Target Paragraphs : {}", format_commas(args.count as i64));
     println!(
-        "・Sudachiモード : {} ({}: {})",
+        " - Sudachi Mode     : {} ({}: {})",
         args.mode.to_ascii_uppercase(),
         dict_type,
         abs_dict.display()
     );
-    println!("・並列ワーカー数: {} スレッド", args.workers.max(1));
+    println!(" - Parallel Workers  : {} threads", args.workers.max(1));
     println!(
-        "・品詞定義参照  : {} ({} ID -> {} 集約品詞)",
+        " - POS Definition    : {} ({} IDs -> {} aggregated POS)",
         abs_left_id.display(),
         format_commas(pos_table.left_id_map.len() as i64),
         pos_table.valid_pos_tags.len()
     );
-    println!("・一時DB        : {}", args.db_file.display());
-    println!("・キャッシュ先  : {}", args.cache_dir.display());
-    println!("・出力先        : {}", args.outdir.display());
+    println!(" - Temp Database     : {}", args.db_file.display());
+    println!(" - Cache Dir         : {}", args.cache_dir.display());
+    println!(" - Output Dir        : {}", args.outdir.display());
     println!("{}", "=".repeat(70));
 
     let sudachi_dict = open_sudachi_dictionary(&resolved_dict_path)?;
@@ -1265,7 +1269,7 @@ pub fn run_build_dictionary(args: &BuildDictionaryArgs) -> Result<Option<ImeDbSt
 
         let batch_size = 2000usize;
         println!(
-            "\n[コーパス走査] 1回の並列走査で全統計（単語・品詞接続・語句連接）を数値pos_idで高速集計します..."
+            "\n[Corpus Scan] Aggregating all statistics in 1 parallel pass..."
         );
 
         let pool = rayon::ThreadPoolBuilder::new()
@@ -1325,7 +1329,7 @@ pub fn run_build_dictionary(args: &BuildDictionaryArgs) -> Result<Option<ImeDbSt
                     100.0
                 };
                 println!(
-                    "  進捗: {} / {} 段落 ({:.1}%) | 処理速度: {} 段落/秒",
+                    "  Progress: {} / {} paragraphs ({:.1}%) | Speed: {} para/sec",
                     format_commas(total_processed as i64),
                     format_commas(args.count as i64),
                     pct,
@@ -1337,7 +1341,7 @@ pub fn run_build_dictionary(args: &BuildDictionaryArgs) -> Result<Option<ImeDbSt
 
         flush_to_sqlite(&mut conn, &mut mem_counts)?;
         println!(
-            "\n全 {} 段落の解析が完了しました (所要時間: {:.1} 秒)",
+            "\nAnalysis of all {} paragraphs completed in {:.1} sec",
             format_commas(total_processed as i64),
             t0.elapsed().as_secs_f64()
         );
@@ -1358,28 +1362,83 @@ pub fn run_build_dictionary(args: &BuildDictionaryArgs) -> Result<Option<ImeDbSt
 
     let abs_out = fs::canonicalize(&ime_db_path).unwrap_or_else(|_| ime_db_path.clone());
     println!("{}", "=".repeat(70));
-    println!("■ IME用SQLite DBの生成が完了しました！");
+    println!("[+] IME SQLite DB Generation Completed!");
     println!(
-        "    記号・補助記号の全件収録: {} エントリー（うち新規追加: {} 件）",
+        "    Symbols: {} total ({} newly added)",
         format_commas(symbol_total as i64),
         format_commas(symbol_inserted as i64)
     );
     println!(
-        "    既存DBからの追加除外: {} エントリー",
+        "    Filtered existing entries: {}",
         format_commas(filtered_existing as i64)
     );
     println!(
-        "    低頻度長名詞の除外: {} エントリー",
+        "    Filtered low-freq long nouns: {}",
         format_commas(filtered_nouns as i64)
     );
     println!(
-        " 4. IME用SQLite DB: {} ({} 読み・品詞 / {} 表記 / {} 次単語連接)",
+        " 4. IME SQLite DB: {} ({} reading-POS / {} surfaces / {} word transitions)",
         abs_out.display(),
         format_commas(stats.reading_pos_count as i64),
         format_commas(stats.surface_count as i64),
         format_commas(stats.word_transition_count as i64)
     );
+
+    // ZIP compression
+    let zip_db_path = args.outdir.join("system_dict.db.zip");
+    println!(" 5. Compressing ZIP: {} -> {}", ime_db_path.display(), zip_db_path.display());
+    compress_file_to_zip(&ime_db_path, &zip_db_path, "system_dict.db")?;
+    let checksum = compute_file_sha256(&zip_db_path)?;
+    println!("    ZIP Compression Done (SHA-256: {})", checksum);
+
+    // Deploy to app/src/main/assets/dictionary
+    if !args.assets_dir.as_os_str().is_empty() {
+        fs::create_dir_all(&args.assets_dir)?;
+        let target_zip = args.assets_dir.join("system_dict.db.zip");
+        let target_checksum = args.assets_dir.join("dict_checksum.txt");
+
+        if zip_db_path != target_zip {
+            fs::copy(&zip_db_path, &target_zip)?;
+        }
+        fs::write(&target_checksum, format!("{checksum}\n"))?;
+
+        let abs_zip = fs::canonicalize(&target_zip).unwrap_or_else(|_| target_zip.clone());
+        println!(" 6. Asset Deployment Completed:");
+        println!("    - Asset ZIP  : {}", abs_zip.display());
+        println!("    - Checksum   : {}", target_checksum.display());
+    }
     println!("{}", "=".repeat(70));
 
     Ok(Some(stats))
+}
+
+fn compress_file_to_zip(src_file: &Path, zip_file: &Path, entry_name: &str) -> Result<(), DynError> {
+    if let Some(parent) = zip_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let f = File::create(zip_file)?;
+    let mut zip = zip::ZipWriter::new(f);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    zip.start_file(entry_name, options)?;
+    let mut src_f = File::open(src_file)?;
+    io::copy(&mut src_f, &mut zip)?;
+    zip.finish()?;
+    Ok(())
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, DynError> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }

@@ -285,7 +285,7 @@ pub fn ensure_left_id_def(
 
     if !zip_path.is_file() || fs::metadata(&zip_path)?.len() == 0 {
         println!(
-            "UniDic品詞定義アーカイブをダウンロード中: {} -> {}",
+            "Downloading UniDic POS definition archive: {} -> {}",
             UNIDIC_SRC_URL,
             zip_path.display()
         );
@@ -293,12 +293,12 @@ pub fn ensure_left_id_def(
     }
 
     println!(
-        "{} から {} を展開中 -> {}",
+        "Extracting {} from {} -> {}",
+        LEFT_ID_DEF_NAME,
         zip_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(UNIDIC_ZIP_NAME),
-        LEFT_ID_DEF_NAME,
         left_id_path.display()
     );
     let zip_file = File::open(&zip_path)?;
