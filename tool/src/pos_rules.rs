@@ -195,14 +195,17 @@ pub fn is_discarded_pos<S: AsRef<str>>(pos: &[S]) -> bool {
 pub fn get_inflected_pos<S: AsRef<str>>(pos: &[S]) -> String {
     let major = pos[0].as_ref();
     let sub1 = pos[1].as_ref();
-    let infl_type = pos[4].as_ref();
-    let infl_form = pos[5].as_ref();
+    let sub2 = if pos.len() > 2 { pos[2].as_ref() } else { "" };
+    let infl_type = if pos.len() > 4 { pos[4].as_ref() } else { "" };
+    let infl_form = if pos.len() > 5 { pos[5].as_ref() } else { "" };
 
     let mut prefix = if matches!(
         major,
         "動詞" | "形容詞" | "形状詞" | "感動詞" | "記号" | "補助記号"
     ) {
         major.to_string()
+    } else if major == "名詞" && sub1 == "普通名詞" && sub2 == "サ変可能" {
+        "名詞-普通名詞-サ変可能".to_string()
     } else if !sub1.is_empty() && sub1 != "*" {
         format!("{major}-{sub1}")
     } else {
@@ -222,7 +225,11 @@ pub fn get_inflected_pos<S: AsRef<str>>(pos: &[S]) -> String {
             infl_type
         };
         let base_infl_form = infl_form.split('-').next().unwrap_or(infl_form);
-        prefix = format!("{prefix}-{base_infl_type}-{base_infl_form}");
+        if prefix == "形容詞" || prefix == base_infl_type {
+            prefix = format!("{prefix}-{base_infl_form}");
+        } else {
+            prefix = format!("{prefix}-{base_infl_type}-{base_infl_form}");
+        }
     }
 
     prefix

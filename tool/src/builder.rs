@@ -16,7 +16,7 @@ use sudachi::dic::subset::InfoSubset;
 use sudachi::prelude::*;
 
 use crate::pos_rules::{
-    CC100_JA_URL, download_file, ensure_left_id_def, format_commas, get_inflected_pos,
+    CC100_JA_URL, LeftIdPosTable, download_file, ensure_left_id_def, format_commas, get_inflected_pos,
     is_discarded_pos, is_symbol_major, is_valid_numeral_token, is_valid_token, kata_to_hira,
     load_left_id_pos_table, open_http_reader, split_sentences, word_entry_rejection_reason,
 };
@@ -60,6 +60,10 @@ pub struct BuildDictionaryArgs {
     /// 成果物出力ディレクトリ
     #[arg(long = "outdir", default_value = "output")]
     pub outdir: PathBuf,
+
+    /// Wikipedia ダンプから解析する記事数上限 (デフォルト: 10,000)
+    #[arg(long = "wiki-count", default_value_t = 10_000)]
+    pub wiki_count: usize,
 
     /// アセット配備先ディレクトリ
     #[arg(long = "assets-dir", default_value = "app/src/main/assets/dictionary")]
@@ -711,11 +715,14 @@ fn filter_low_frequency_long_nouns(
 
 fn export_ime_database_from_aggregate_db(
     source_conn: &Connection,
-    id_to_pos: &HashMap<i32, String>,
+    pos_table: &LeftIdPosTable,
+    download_dir: &Path,
     db_path: &Path,
+    assets_dir: &Path,
     coverage: f64,
     default_transition_cost: i32,
 ) -> Result<ImeDbStats, DynError> {
+    let id_to_pos = &pos_table.id_to_pos;
     let num_pos = id_to_pos.len();
     for pid in 0..num_pos {
         if !id_to_pos.contains_key(&(pid as i32)) {
@@ -742,41 +749,17 @@ fn export_ime_database_from_aggregate_db(
         })?;
         for row_res in rows {
             let (reading, pos_id, group_count) = row_res?;
-            let cost = (-((group_count as f64) / (total_words as f64)).ln() * 1000.0) as i32;
-            group_costs.push((reading, pos_id, cost));
+            let prob = (group_count as f64 + 0.5) / (total_words as f64 + 0.5 * 100000.0);
+            let cost = (-1000.0 * prob.ln()).round() as i32;
+            group_costs.push((reading, pos_id, cost.clamp(0, 32767)));
         }
     }
 
-    let mut pos_totals: HashMap<i32, i64> = HashMap::new();
-    {
-        let mut stmt =
-            source_conn.prepare("SELECT p1, SUM(count) FROM pos_transitions GROUP BY p1;")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)?)))?;
-        for row_res in rows {
-            let (p1, total) = row_res?;
-            pos_totals.insert(p1, total);
-        }
-    }
-
-    let mut matrix = vec![default_transition_cost; num_pos * num_pos];
-    {
-        let mut stmt = source_conn.prepare("SELECT p1, p2, count FROM pos_transitions;")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i32>(0)?,
-                row.get::<_, i32>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-        for row_res in rows {
-            let (p1, p2, count) = row_res?;
-            if p1 >= 0 && (p1 as usize) < num_pos && p2 >= 0 && (p2 as usize) < num_pos {
-                let total = pos_totals.get(&p1).copied().unwrap_or(count).max(1);
-                let cost = (-((count as f64) / (total as f64)).ln() * 1000.0) as i32;
-                matrix[(p1 as usize) * num_pos + (p2 as usize)] = cost;
-            }
-        }
-    }
+    let matrix = if let Some(sudachi_matrix) = find_and_aggregate_sudachi_matrix(download_dir, pos_table, num_pos) {
+        sudachi_matrix
+    } else {
+        vec![default_transition_cost; num_pos * num_pos]
+    };
 
     let total_word_transition_count: i64 = source_conn
         .query_row(
@@ -843,7 +826,7 @@ fn export_ime_database_from_aggregate_db(
                 reading TEXT NOT NULL,
                 pos_id INTEGER NOT NULL,
                 surface TEXT NOT NULL,
-                timestamp INTEGER NOT NULL,
+                score INTEGER NOT NULL,
                 PRIMARY KEY (reading, pos_id, surface),
                 FOREIGN KEY (reading, pos_id)
                     REFERENCES reading_pos(reading, pos_id)
@@ -882,11 +865,16 @@ fn export_ime_database_from_aggregate_db(
             ",
         )?;
 
+        let out_dir = db_path.parent().unwrap_or_else(|| Path::new("output"));
+
         {
             let mut stmt = tx.prepare("INSERT INTO pos_tags (pos_id, pos_tag) VALUES (?1, ?2);")?;
             for pid in 0..num_pos {
                 let tag = &id_to_pos[&(pid as i32)];
                 stmt.execute(params![pid as i32, tag])?;
+            }
+            if let Err(e) = export_pos_definitions(num_pos, id_to_pos, out_dir, assets_dir) {
+                eprintln!("  警告: 品詞定義 TSV/BIN 出力失敗: {e}");
             }
         }
 
@@ -939,11 +927,11 @@ fn export_ime_database_from_aggregate_db(
                  ORDER BY reading ASC, pos_id ASC, count DESC, surface ASC;",
             )?;
             let mut dst_stmt = tx.prepare(
-                "INSERT INTO surface_candidates (reading, pos_id, surface, timestamp)
+                "INSERT INTO surface_candidates (reading, pos_id, surface, score)
                  VALUES (?1, ?2, ?3, ?4);",
             )?;
             let mut current_group: Option<(String, i32)> = None;
-            let mut timestamp = 999i32;
+            let mut score = 999i64;
             let rows = src_stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -959,11 +947,11 @@ fn export_ime_database_from_aggregate_db(
                     .unwrap_or(false);
                 if !same_group {
                     current_group = Some((reading.clone(), pos_id));
-                    timestamp = 999;
+                    score = 999;
                 } else {
-                    timestamp = (timestamp - 1).max(1);
+                    score = (score - 1).max(1);
                 }
-                dst_stmt.execute(params![reading, pos_id, surface, timestamp])?;
+                dst_stmt.execute(params![reading, pos_id, surface, score])?;
                 surface_count += 1;
             }
         }
@@ -975,6 +963,9 @@ fn export_ime_database_from_aggregate_db(
             )?;
             for (index, &cost) in matrix.iter().enumerate() {
                 dst_stmt.execute(params![(index / num_pos) as i32, (index % num_pos) as i32, cost])?;
+            }
+            if let Err(e) = export_pos_matrix(num_pos, id_to_pos, &matrix, out_dir, assets_dir) {
+                eprintln!("  警告: 接続マトリクス TSV/BIN 出力失敗: {e}");
             }
         }
 
@@ -1025,7 +1016,7 @@ fn export_ime_database_from_aggregate_db(
         tx.execute_batch(
             "
             CREATE INDEX idx_surface_candidates_rank
-            ON surface_candidates (reading, pos_id, timestamp DESC, surface ASC);
+            ON surface_candidates (reading, pos_id, score DESC, surface ASC);
             CREATE INDEX idx_word_transitions_previous_surface
             ON word_transitions (previous_surface);
             ",
@@ -1348,14 +1339,109 @@ pub fn run_build_dictionary(args: &BuildDictionaryArgs) -> Result<Option<ImeDbSt
         println!("{}", "=".repeat(70));
     }
 
+    if !args.export_only {
+        let wiki_files = find_all_wiki_dump_files(&args.download_dir);
+        let wiki_limit = args.wiki_count;
+        let wiki_cache_file = args.cache_dir.join(format!("wiki_paragraphs_{}.txt", if wiki_limit == 0 { "all".to_string() } else { wiki_limit.to_string() }));
+
+        let mut wiki_mem_counts = BatchCounts::default();
+        let t_wiki = Instant::now();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(args.workers.max(1)).build()?;
+
+        if wiki_cache_file.is_file() && fs::metadata(&wiki_cache_file).map(|m| m.len() > 0).unwrap_or(false) {
+            println!("\n[Wikipedia Corpus Scan] Loading pre-extracted paragraphs from cache: {}", wiki_cache_file.display());
+            let text = fs::read_to_string(&wiki_cache_file)?;
+            let paragraphs: Vec<String> = text.split("\n\n").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            println!("  Loaded {} paragraphs from Wikipedia cache.", format_commas(paragraphs.len() as i64));
+
+            let sub_batches: Vec<&[String]> = paragraphs.chunks(200).collect();
+            let partial_counts: Vec<BatchCounts> = pool.install(|| {
+                sub_batches
+                    .into_par_iter()
+                    .map_init(
+                        || {
+                            let mut tok = StatefulTokenizer::new(&sudachi_dict, split_mode);
+                            tok.set_subset(InfoSubset::HEADWORD | InfoSubset::READING_FORM | InfoSubset::POS_ID);
+                            let mlist = MorphemeList::empty(&sudachi_dict);
+                            (tok, mlist)
+                        },
+                        |(tok, mlist), slice| {
+                            process_paragraph_slice(slice, tok, mlist, &pos_table.pos_to_new_id)
+                        },
+                    )
+                    .collect()
+            });
+
+            for pc in partial_counts {
+                wiki_mem_counts.merge_from(pc);
+            }
+            flush_to_sqlite(&mut conn, &mut wiki_mem_counts)?;
+            println!("  Wikipedia Cache Analysis completed in {:.1} sec", t_wiki.elapsed().as_secs_f64());
+            println!("{}", "=".repeat(70));
+        } else if !wiki_files.is_empty() {
+            println!("\n[Wikipedia Corpus Scan] Found {} Wikipedia dump file(s).", wiki_files.len());
+            for f in &wiki_files {
+                println!("  - {}", f.display());
+            }
+
+            let mut all_wiki_paragraphs: Vec<String> = Vec::new();
+
+            let _ = stream_wiki_paragraphs(&wiki_files, wiki_limit, 2000, |batch| {
+                all_wiki_paragraphs.extend(batch.iter().cloned());
+                let sub_batches: Vec<&[String]> = batch.chunks(200).collect();
+                let partial_counts: Vec<BatchCounts> = pool.install(|| {
+                    sub_batches
+                        .into_par_iter()
+                        .map_init(
+                            || {
+                                let mut tok = StatefulTokenizer::new(&sudachi_dict, split_mode);
+                                tok.set_subset(InfoSubset::HEADWORD | InfoSubset::READING_FORM | InfoSubset::POS_ID);
+                                let mlist = MorphemeList::empty(&sudachi_dict);
+                                (tok, mlist)
+                            },
+                            |(tok, mlist), slice| {
+                                process_paragraph_slice(slice, tok, mlist, &pos_table.pos_to_new_id)
+                            },
+                        )
+                        .collect()
+                });
+
+                for pc in partial_counts {
+                    wiki_mem_counts.merge_from(pc);
+                }
+
+                if wiki_mem_counts.word_trans.len() >= 400_000 || wiki_mem_counts.words.len() >= 200_000 {
+                    let _ = flush_to_sqlite(&mut conn, &mut wiki_mem_counts);
+                }
+                Ok(())
+            });
+
+            flush_to_sqlite(&mut conn, &mut wiki_mem_counts)?;
+
+            if !all_wiki_paragraphs.is_empty() {
+                if let Some(parent) = wiki_cache_file.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(_) = fs::write(&wiki_cache_file, all_wiki_paragraphs.join("\n\n")) {
+                    println!("  Saved {} extracted Wikipedia paragraphs to cache: {}", format_commas(all_wiki_paragraphs.len() as i64), wiki_cache_file.display());
+                }
+            }
+
+            println!("  Wikipedia Corpus Analysis completed in {:.1} sec", t_wiki.elapsed().as_secs_f64());
+            println!("{}", "=".repeat(70));
+        }
+    }
+
     let (symbol_total, symbol_inserted) =
         seed_symbol_entries(&mut conn, &sudachi_dict, &pos_table.pos_to_new_id)?;
     let filtered_existing = filter_existing_dictionary_entries(&mut conn, &pos_table.id_to_pos)?;
     let filtered_nouns = filter_low_frequency_long_nouns(&conn, &pos_table.pos_to_new_id)?;
     let stats = export_ime_database_from_aggregate_db(
         &conn,
-        &pos_table.id_to_pos,
+        &pos_table,
+        &args.download_dir,
         &ime_db_path,
+        &args.assets_dir,
         args.coverage,
         32767,
     )?;
@@ -1441,4 +1527,355 @@ fn compute_file_sha256(path: &Path) -> Result<String, DynError> {
         hasher.update(&buffer[..count]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn export_pos_definitions(
+    num_pos: usize,
+    id_to_pos: &HashMap<i32, String>,
+    out_dir: &Path,
+    assets_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let tsv_content = {
+        let mut lines = Vec::with_capacity(num_pos + 1);
+        lines.push("品詞ID\t品詞名".to_string());
+        for pid in 0..num_pos {
+            if let Some(tag) = id_to_pos.get(&(pid as i32)) {
+                lines.push(format!("{}\t{}", pid, tag));
+            }
+        }
+        lines.join("\n") + "\n"
+    };
+
+    let _ = fs::create_dir_all(out_dir);
+    let out_tsv = out_dir.join("pos_id.tsv");
+    fs::write(&out_tsv, &tsv_content)?;
+    println!("  品詞定義 TSV (デバッグ用) を出力完了: {}", out_tsv.display());
+
+    let assets_tsv = assets_dir.join("pos_id.tsv");
+    if assets_tsv.exists() {
+        let _ = fs::remove_file(assets_tsv);
+    }
+
+    let bin_bytes = {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(num_pos as u16).to_be_bytes());
+        for pid in 0..num_pos {
+            let tag = id_to_pos.get(&(pid as i32)).map(|s| s.as_str()).unwrap_or("");
+            let tag_bytes = tag.as_bytes();
+            bytes.extend_from_slice(&(tag_bytes.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(tag_bytes);
+        }
+        bytes
+    };
+
+    let out_bin = out_dir.join("pos_id.bin");
+    let _ = fs::write(&out_bin, &bin_bytes);
+
+    let assets_bin = assets_dir.join("pos_id.bin");
+    let _ = fs::create_dir_all(&assets_dir);
+    fs::write(&assets_bin, &bin_bytes)?;
+    println!("  品詞定義バイナリ pos_id.bin を配備完了: {}", assets_bin.display());
+
+    Ok(())
+}
+
+fn export_pos_matrix(
+    num_pos: usize,
+    id_to_pos: &HashMap<i32, String>,
+    matrix: &[i32],
+    out_dir: &Path,
+    assets_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let bin_bytes = {
+        let mut bytes = Vec::with_capacity(4 + num_pos * num_pos * 2);
+        bytes.extend_from_slice(&(num_pos as u16).to_be_bytes());
+        bytes.extend_from_slice(&(num_pos as u16).to_be_bytes());
+        for &cost in matrix {
+            let clamped_cost = cost.clamp(0, 32767) as i16;
+            bytes.extend_from_slice(&clamped_cost.to_be_bytes());
+        }
+        bytes
+    };
+
+    let out_bin = out_dir.join("pos_matrix.bin");
+    let _ = fs::write(&out_bin, &bin_bytes);
+
+    let assets_bin = assets_dir.join("pos_matrix.bin");
+    let _ = fs::create_dir_all(&assets_dir);
+    fs::write(&assets_bin, &bin_bytes)?;
+    println!("  接続マトリクスバイナリ pos_matrix.bin ({}x{}) を配備完了: {}", num_pos, num_pos, assets_bin.display());
+
+    let assets_tsv = assets_dir.join("pos_matrix.tsv");
+    if assets_tsv.exists() {
+        let _ = fs::remove_file(assets_tsv);
+    }
+
+    let tsv_content = {
+        let mut lines = Vec::with_capacity(num_pos * num_pos + 1);
+        lines.push("前品詞ID\t前品詞名\t次品詞ID\t次品詞名\t接続コスト".to_string());
+        for p1 in 0..num_pos {
+            let p1_tag = id_to_pos.get(&(p1 as i32)).map(|s| s.as_str()).unwrap_or("");
+            for p2 in 0..num_pos {
+                let p2_tag = id_to_pos.get(&(p2 as i32)).map(|s| s.as_str()).unwrap_or("");
+                let cost = matrix[p1 * num_pos + p2];
+                lines.push(format!("{}\t{}\t{}\t{}\t{}", p1, p1_tag, p2, p2_tag, cost));
+            }
+        }
+        lines.join("\n") + "\n"
+    };
+
+    let _ = fs::create_dir_all(out_dir);
+    let out_tsv = out_dir.join("pos_matrix.tsv");
+    fs::write(&out_tsv, &tsv_content)?;
+    println!("  接続マトリクス TSV (デバッグ用) を出力完了: {}", out_tsv.display());
+
+    Ok(())
+}
+
+fn find_and_aggregate_sudachi_matrix(
+    download_dir: &Path,
+    pos_table: &LeftIdPosTable,
+    num_pos: usize,
+) -> Option<Vec<i32>> {
+    let mut files_to_check = Vec::new();
+
+    let user_downloads = if let Ok(profile) = std::env::var("USERPROFILE") {
+        Some(PathBuf::from(profile).join("Downloads"))
+    } else {
+        None
+    };
+
+    let search_dirs = [
+        Some(download_dir.to_path_buf()),
+        Some(download_dir.join("jawiki")),
+        Some(PathBuf::from("download")),
+        Some(PathBuf::from("downloads")),
+        Some(PathBuf::from("download/jawiki")),
+        Some(PathBuf::from("downloads/jawiki")),
+        user_downloads,
+    ];
+
+    for dir in search_dirs.into_iter().flatten() {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                    if name.contains("matrix") && (name.ends_with(".zip") || name.ends_with(".def") || name.ends_with(".txt")) {
+                        if !files_to_check.contains(&path) {
+                            files_to_check.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for file_path in files_to_check {
+        println!("  [Sudachi Matrix] Attempting to load matrix from: {}", file_path.display());
+        let mut matrix = vec![32767i32; num_pos * num_pos];
+        let mut loaded_count = 0usize;
+
+        let content_result: Result<String, DynError> = (|| {
+            let name = file_path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+            if name.ends_with(".zip") {
+                let f = File::open(&file_path)?;
+                let mut zip = zip::ZipArchive::new(f)?;
+                for i in 0..zip.len() {
+                    let mut file = zip.by_index(i)?;
+                    let fname = file.enclosed_name().and_then(|p| p.to_str().map(|s| s.to_lowercase())).unwrap_or_default();
+                    if fname.contains("matrix.def") || fname.contains("matrix") {
+                        let mut s = String::new();
+                        file.read_to_string(&mut s)?;
+                        return Ok(s);
+                    }
+                }
+                Err("No matrix.def inside zip".into())
+            } else {
+                let s = fs::read_to_string(&file_path)?;
+                Ok(s)
+            }
+        })();
+
+        if let Ok(text) = content_result {
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 3 {
+                    if let (Ok(left_id), Ok(right_id), Ok(cost)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
+                        let p1 = pos_table.left_id_map.get(&left_id).cloned().flatten();
+                        let p2 = pos_table.left_id_map.get(&right_id).cloned().flatten();
+                        if let (Some(tag1), Some(tag2)) = (p1, p2) {
+                            if let (Some(&new_p1), Some(&new_p2)) = (pos_table.pos_to_new_id.get(&tag1), pos_table.pos_to_new_id.get(&tag2)) {
+                                let idx = (new_p1 as usize) * num_pos + (new_p2 as usize);
+                                matrix[idx] = matrix[idx].min(cost.max(0));
+                                loaded_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if loaded_count > 100_000 {
+                println!("  [Sudachi Matrix] Successfully aggregated {} original connection rules into {}x{} matrix!", format_commas(loaded_count as i64), num_pos, num_pos);
+                return Some(matrix);
+            }
+        }
+    }
+    None
+}
+
+fn find_all_wiki_dump_files(download_dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let user_downloads = if let Ok(profile) = std::env::var("USERPROFILE") {
+        Some(PathBuf::from(profile).join("Downloads"))
+    } else {
+        None
+    };
+
+    let search_dirs = [
+        Some(download_dir.to_path_buf()),
+        Some(download_dir.join("jawiki")),
+        Some(PathBuf::from("download")),
+        Some(PathBuf::from("downloads")),
+        Some(PathBuf::from("download/jawiki")),
+        Some(PathBuf::from("downloads/jawiki")),
+        user_downloads,
+    ];
+
+    for dir in search_dirs.into_iter().flatten() {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                    if (name.contains("jawiki") || name.contains("cirrus") || name.contains("content"))
+                        && (name.ends_with(".bz2") || name.ends_with(".gz") || name.ends_with(".json") || name.ends_with(".xml"))
+                    {
+                        if !name.contains("unidic") && !name.contains("left-id") && !files.contains(&path) {
+                            files.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn stream_wiki_paragraphs<F>(
+    files: &[PathBuf],
+    max_articles: usize,
+    batch_size: usize,
+    mut on_batch: F,
+) -> Result<usize, DynError>
+where
+    F: FnMut(Vec<String>) -> Result<(), DynError>,
+{
+    let target_limit = if max_articles == 0 { usize::MAX } else { max_articles };
+    let mut article_count = 0usize;
+    let mut paragraph_count = 0usize;
+    let mut accumulated = Vec::with_capacity(batch_size);
+
+    for (file_idx, file_path) in files.iter().enumerate() {
+        if article_count >= target_limit {
+            break;
+        }
+        println!("  [Wikipedia Scan] ({}/{}) Reading dump: {}", file_idx + 1, files.len(), file_path.display());
+        let file = File::open(file_path)?;
+        let buf_reader = BufReader::with_capacity(2 * 1024 * 1024, file);
+
+        let name = file_path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        let reader: Box<dyn Read> = if name.ends_with(".bz2") {
+            Box::new(bzip2::read::BzDecoder::new(buf_reader))
+        } else if name.ends_with(".gz") {
+            Box::new(flate2::read::GzDecoder::new(buf_reader))
+        } else {
+            Box::new(buf_reader)
+        };
+
+        let mut line_reader = BufReader::with_capacity(2 * 1024 * 1024, reader);
+        let mut line_buf = Vec::with_capacity(64 * 1024);
+
+        while article_count < target_limit {
+            line_buf.clear();
+            let n = line_reader.read_until(b'\n', &mut line_buf)?;
+            if n == 0 {
+                break;
+            }
+            let line_str = String::from_utf8_lossy(&line_buf);
+
+            if line_str.contains("\"text\"") || line_str.contains("\"auxiliary_text\"") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line_str) {
+                    let mut found_article = false;
+                    if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
+                        if text.chars().count() >= 20 {
+                            found_article = true;
+                            for para in text.split('\n') {
+                                let mut clean_para = para.trim();
+                                // 脚注・出典セクション ( ^ “...” や  ^ “...” ) 以降のメタデータ文節をカット
+                                if let Some(pos) = clean_para.find(" ^ ") {
+                                    clean_para = &clean_para[..pos];
+                                }
+                                if let Some(pos) = clean_para.find(" ^\"") {
+                                    clean_para = &clean_para[..pos];
+                                }
+                                let clean = clean_para.trim();
+                                if clean.chars().count() >= 15 {
+                                    accumulated.push(clean.to_string());
+                                    paragraph_count += 1;
+                                    if accumulated.len() >= batch_size {
+                                        let batch = accumulated.drain(..).collect();
+                                        on_batch(batch)?;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(aux) = v.get("auxiliary_text").and_then(|t| t.as_array()) {
+                        for para in aux {
+                            if let Some(clean) = para.as_str().map(|s| s.trim()).filter(|s| s.chars().count() >= 15) {
+                                accumulated.push(clean.to_string());
+                                paragraph_count += 1;
+                                found_article = true;
+                                if accumulated.len() >= batch_size {
+                                    let batch = accumulated.drain(..).collect();
+                                    on_batch(batch)?;
+                                }
+                            }
+                        }
+                    }
+                    if found_article {
+                        article_count += 1;
+                        if article_count % 5000 == 0 {
+                            println!("    Wikipedia progress: {} articles ({} paragraphs extracted)", format_commas(article_count as i64), format_commas(paragraph_count as i64));
+                        }
+                    }
+                }
+            } else if name.contains(".xml") || line_str.contains("<text") {
+                let clean = line_str.trim();
+                if clean.chars().count() >= 20 && !clean.starts_with('<') && !clean.starts_with('|') && !clean.starts_with('{') {
+                    accumulated.push(clean.to_string());
+                    paragraph_count += 1;
+                    article_count += 1;
+                    if accumulated.len() >= batch_size {
+                        let batch = accumulated.drain(..).collect();
+                        on_batch(batch)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if !accumulated.is_empty() {
+        on_batch(accumulated)?;
+    }
+
+    println!("  [Wikipedia Scan] Complete! Total {} articles ({} paragraphs) processed.", format_commas(article_count as i64), format_commas(paragraph_count as i64));
+    Ok(article_count)
 }

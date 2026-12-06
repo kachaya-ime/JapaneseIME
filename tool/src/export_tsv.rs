@@ -7,7 +7,7 @@ use rusqlite::{Connection, params};
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 
-const WORD_HEADER: &[&str] = &["読み", "表記", "品詞タグ", "単語生起コスト", "タイムスタンプ"];
+const WORD_HEADER: &[&str] = &["読み", "表記", "品詞タグ", "スコア"];
 const POS_TRANSITION_HEADER: &[&str] = &["前品詞(活用形)", "次品詞(活用形)", "接続コスト"];
 const WORD_TRANSITION_HEADER: &[&str] = &[
     "前単語読み",
@@ -158,12 +158,12 @@ pub fn export_tsvs(db_path: &Path, out_dir: &Path) -> Result<ExportTsvStats, Dyn
         w.flush()?;
     }
 
-    let word_query_base = "SELECT rp.reading, sc.surface, pt.pos_tag, rp.word_cost, sc.timestamp
+    let word_query_base = "SELECT rp.reading, sc.surface, pt.pos_tag, sc.score
          FROM surface_candidates sc
          INNER JOIN reading_pos rp
              ON sc.reading = rp.reading AND sc.pos_id = rp.pos_id
          INNER JOIN pos_tags pt ON rp.pos_id = pt.pos_id";
-    let word_order = " ORDER BY rp.reading, rp.pos_id, sc.timestamp DESC, sc.surface ASC;";
+    let word_order = " ORDER BY rp.reading, rp.pos_id, sc.score DESC, sc.surface ASC;";
 
     // 2. word_dict.tsv
     let mut word_count = 0usize;
@@ -177,59 +177,65 @@ pub fn export_tsvs(db_path: &Path, out_dir: &Path) -> Result<ExportTsvStats, Dyn
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, i32>(3)?,
-                row.get::<_, i32>(4)?,
             ))
         })?;
         for r in rows {
-            let (reading, surface, pos_tag, cost, ts) = r?;
-            write_tsv_row(&mut w, &[reading, surface, pos_tag, cost.to_string(), ts.to_string()])?;
+            let (reading, surface, pos_tag, score) = r?;
+            write_tsv_row(&mut w, &[reading, surface, pos_tag, score.to_string()])?;
             word_count += 1;
         }
         w.flush()?;
     }
 
-    // 3. word_dict_by_pos_debug/
-    let by_pos_dir = out_dir.join("word_dict_by_pos_debug");
-    fs::create_dir_all(&by_pos_dir)?;
-    for entry_res in fs::read_dir(&by_pos_dir)? {
-        let entry = entry_res?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with("word_dict_") && name_str.ends_with(".tsv") {
-            let _ = fs::remove_file(entry.path());
-        }
+    // 3. 大分類ごとの品詞別 TSV (by_pos/{大分類}.tsv)
+    let old_by_pos_dir = out_dir.join("word_dict_by_pos_debug");
+    if old_by_pos_dir.exists() {
+        let _ = fs::remove_dir_all(&old_by_pos_dir);
     }
 
+    let by_pos_dir = out_dir.join("by_pos");
+    if by_pos_dir.exists() {
+        let _ = fs::remove_dir_all(&by_pos_dir);
+    }
+    fs::create_dir_all(&by_pos_dir)?;
+
+    let mut major_writers: HashMap<String, BufWriter<File>> = HashMap::new();
     let mut pos_specific_word_files = 0usize;
+
     {
-        let mut stmt = conn.prepare(&format!("{word_query_base} WHERE rp.pos_id = ?1{word_order}"))?;
-        for (pos_id, pos_tag) in &pos_tags {
-            if *pos_id == 0 {
+        let mut stmt = conn.prepare(&format!("{word_query_base}{word_order}"))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i32>(3)?,
+            ))
+        })?;
+
+        for r in rows {
+            let (reading, surface, tag, score) = r?;
+            if tag == "BOS/EOS" {
                 continue;
             }
-            let safe_tag = sanitize_filename(pos_tag);
-            let path = by_pos_dir.join(format!("word_dict_{pos_id:02}_{safe_tag}.tsv"));
-            let mut w = BufWriter::new(File::create(path)?);
-            write_tsv_row(&mut w, WORD_HEADER)?;
-            let mut count = 0usize;
-            let rows = stmt.query_map(params![pos_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i32>(3)?,
-                    row.get::<_, i32>(4)?,
-                ))
-            })?;
-            for r in rows {
-                let (reading, surface, tag, cost, ts) = r?;
-                write_tsv_row(&mut w, &[reading, surface, tag, cost.to_string(), ts.to_string()])?;
-                count += 1;
-            }
-            w.flush()?;
-            if count > 0 {
+            let major_tag = tag.split('-').next().unwrap_or(&tag).to_string();
+            let safe_major = sanitize_filename(&major_tag);
+
+            if !major_writers.contains_key(&safe_major) {
+                let path = by_pos_dir.join(format!("{safe_major}.tsv"));
+                let mut w = BufWriter::new(File::create(path)?);
+                write_tsv_row(&mut w, WORD_HEADER)?;
+                major_writers.insert(safe_major.clone(), w);
                 pos_specific_word_files += 1;
             }
+
+            if let Some(w) = major_writers.get_mut(&safe_major) {
+                write_tsv_row(w, &[reading, surface, tag, score.to_string()])?;
+            }
+        }
+
+        for (_, mut w) in major_writers {
+            w.flush()?;
         }
     }
 

@@ -56,6 +56,11 @@ tasks.register('runRustDictBuilder', Exec) {
     } else if (project.hasProperty('maxCorpusLines')) {
         rustArgs.addAll(['-c', project.property('maxCorpusLines').toString()])
     }
+    if (project.hasProperty('wikiCount')) {
+        rustArgs.addAll(['--wiki-count', project.property('wikiCount').toString()])
+    } else if (project.hasProperty('wikiMaxArticles')) {
+        rustArgs.addAll(['--wiki-count', project.property('wikiMaxArticles').toString()])
+    }
     if (project.hasProperty('mode')) {
         rustArgs.addAll(['-m', project.property('mode').toString()])
     }

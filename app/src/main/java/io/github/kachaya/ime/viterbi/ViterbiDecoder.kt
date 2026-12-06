@@ -252,7 +252,7 @@ class ViterbiDecoder constructor(
                 "${w.surface}$altText[${posStr}]"
             }
 
-            println("  [%2d] %-16s (Score: %d)".format(index + 1, fullPhrase, path.totalCost))
+            println("  [%2d] %-16s (Cost: %d)".format(index + 1, fullPhrase, path.totalCost))
             println("       └ Stage 1 Lattice: %s".format(stage1Lattice))
             println("       └ Stage 2 Surface: %s".format(stage2Surfaces))
         }

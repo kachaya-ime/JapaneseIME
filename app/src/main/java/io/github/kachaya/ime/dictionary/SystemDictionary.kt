@@ -3,7 +3,6 @@ package io.github.kachaya.ime.dictionary
 import io.github.kachaya.ime.AssetLoader
 import io.github.kachaya.ime.engine.RomajiConverter
 import java.io.BufferedReader
-import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -21,27 +20,9 @@ class SystemDictionary(val context: Any? = null) {
 
     companion object {
         private const val SYSTEM_DICT = "system_dict"
-
-        private fun deserializeSystemDictBlob(data: ByteArray?): List<SystemDictEntry> {
-            val entries = ArrayList<SystemDictEntry>()
-            if (data == null || data.isEmpty()) return entries
-            try {
-                DataInputStream(ByteArrayInputStream(data)).use { dis ->
-                    val count = dis.readInt()
-                    for (i in 0 until count) {
-                        val surface = dis.readUTF()
-                        val posId = dis.readShort().toInt() and 0xFFFF
-                        val cost = dis.readShort().toInt()
-                        entries.add(SystemDictEntry(surface, posId, cost))
-                    }
-                }
-            } catch (_: Exception) {
-            }
-            return entries
-        }
     }
 
-    private val mFilesDirPath: String = getContextFilesDir(context)?.absolutePath ?: File("work").absolutePath
+    private val mFilesDirPath: String = getContextFilesDir(context)?.absolutePath ?: File("output").absolutePath
     private var mAndroidDb: Any? = null
     private var mPosArray: Array<String>? = null
     private var mMatrixArray: ShortArray? = null
@@ -106,27 +87,18 @@ class SystemDictionary(val context: Any? = null) {
     private fun isLegacyDb(db: Any?): Boolean {
         if (db == null) return false
         try {
-            val cursor = rawQueryAndroid(db, "SELECT `value` FROM dictionary WHERE `key` = ? LIMIT 1", arrayOf("の"))
+            val cursor = rawQueryAndroid(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reading_pos'", emptyArray())
             if (cursor != null) {
                 val moveToFirstMethod = cursor.javaClass.methods.firstOrNull { it.name == "moveToFirst" }
-                val getBlobMethod = cursor.javaClass.methods.firstOrNull { it.name == "getBlob" }
                 val closeMethod = cursor.javaClass.methods.firstOrNull { it.name == "close" }
-
-                val moveToFirst = moveToFirstMethod?.invoke(cursor) as? Boolean ?: false
-                if (moveToFirst) {
-                    val getBlob = getBlobMethod?.invoke(cursor, 0) as? ByteArray
-                    closeMethod?.invoke(cursor)
-                    val entries = deserializeSystemDictBlob(getBlob)
-                    for (e in entries) {
-                        if (e.posId > 200) {
-                            return true
-                        }
-                    }
-                } else {
-                    closeMethod?.invoke(cursor)
+                val hasTable = moveToFirstMethod?.invoke(cursor) as? Boolean ?: false
+                closeMethod?.invoke(cursor)
+                if (!hasTable) {
+                    return true
                 }
             }
         } catch (_: Throwable) {
+            return true
         }
         return false
     }
@@ -217,7 +189,7 @@ class SystemDictionary(val context: Any? = null) {
         if (list.isEmpty()) return emptyList()
         val surfaces = ArrayList<String>(list.size)
         for (e in list) {
-            if (e.surface.isNotEmpty()) {
+            if (e.surface.isNotEmpty() && !surfaces.contains(e.surface)) {
                 surfaces.add(e.surface)
             }
         }
@@ -229,40 +201,52 @@ class SystemDictionary(val context: Any? = null) {
 
         if (mAndroidDb != null) {
             try {
-                val cursor = rawQueryAndroid(mAndroidDb!!, "SELECT `value` FROM dictionary WHERE `key` = ?", arrayOf(key))
+                val cursor = rawQueryAndroid(
+                    mAndroidDb!!,
+                    "SELECT sc.surface, rp.pos_id, rp.word_cost FROM reading_pos rp INNER JOIN surface_candidates sc ON rp.reading = sc.reading AND rp.pos_id = sc.pos_id WHERE rp.reading = ? ORDER BY sc.score DESC, sc.surface ASC",
+                    arrayOf(key)
+                )
                 if (cursor != null) {
-                    val moveToFirstMethod = cursor.javaClass.methods.firstOrNull { it.name == "moveToFirst" }
-                    val getBlobMethod = cursor.javaClass.methods.firstOrNull { it.name == "getBlob" }
+                    val moveToNextMethod = cursor.javaClass.methods.firstOrNull { it.name == "moveToNext" }
+                    val getStringMethod = cursor.javaClass.methods.firstOrNull { it.name == "getString" }
+                    val getIntMethod = cursor.javaClass.methods.firstOrNull { it.name == "getInt" }
                     val closeMethod = cursor.javaClass.methods.firstOrNull { it.name == "close" }
 
-                    val moveToFirst = moveToFirstMethod?.invoke(cursor) as? Boolean ?: false
-                    if (moveToFirst) {
-                        val getBlob = getBlobMethod?.invoke(cursor, 0) as? ByteArray
-                        closeMethod?.invoke(cursor)
-                        return deserializeSystemDictBlob(getBlob)
-                    } else {
-                        closeMethod?.invoke(cursor)
+                    val list = ArrayList<SystemDictEntry>()
+                    while ((moveToNextMethod?.invoke(cursor) as? Boolean) == true) {
+                        val surface = getStringMethod?.invoke(cursor, 0) as? String ?: ""
+                        val posId = getIntMethod?.invoke(cursor, 1) as? Int ?: 0
+                        val cost = getIntMethod?.invoke(cursor, 2) as? Int ?: 0
+                        list.add(SystemDictEntry(surface, posId, cost))
                     }
+                    closeMethod?.invoke(cursor)
+                    if (list.isNotEmpty()) return list
                 }
             } catch (_: Throwable) {
             }
         }
 
         // Desktop PC JVM Fallback using SQLite JDBC
-        val dbFile = File("work/system_dict.db").takeIf { it.exists() }
+        val dbFile = File("output/system_dict.db").takeIf { it.exists() }
             ?: File("$mFilesDirPath/system_dict.db").takeIf { it.exists() }
             ?: File("app/src/main/assets/dictionary/system_dict.db").takeIf { it.exists() }
         if (dbFile != null) {
             try {
                 val url = "jdbc:sqlite:${dbFile.absolutePath}"
                 java.sql.DriverManager.getConnection(url).use { conn ->
-                    conn.prepareStatement("SELECT `value` FROM dictionary WHERE `key` = ?").use { pstmt ->
+                    conn.prepareStatement(
+                        "SELECT sc.surface, rp.pos_id, rp.word_cost FROM reading_pos rp INNER JOIN surface_candidates sc ON rp.reading = sc.reading AND rp.pos_id = sc.pos_id WHERE rp.reading = ? ORDER BY sc.score DESC, sc.surface ASC"
+                    ).use { pstmt ->
                         pstmt.setString(1, key)
                         pstmt.executeQuery().use { rs ->
-                            if (rs.next()) {
-                                val blob = rs.getBytes(1)
-                                return deserializeSystemDictBlob(blob)
+                            val list = ArrayList<SystemDictEntry>()
+                            while (rs.next()) {
+                                val surface = rs.getString(1) ?: ""
+                                val posId = rs.getInt(2)
+                                val cost = rs.getInt(3)
+                                list.add(SystemDictEntry(surface, posId, cost))
                             }
+                            if (list.isNotEmpty()) return list
                         }
                     }
                 }
@@ -278,34 +262,116 @@ class SystemDictionary(val context: Any? = null) {
     )
 
     fun getReadingPosGroups(key: String?): List<ReadingPosGroup> {
-        val entries = getSystemDictEntries(key)
-        if (entries.isEmpty()) return emptyList()
+        if (key.isNullOrEmpty()) return emptyList()
 
-        val groupMap = HashMap<Int, Int>()
-        for (e in entries) {
-            val currentMin = groupMap[e.posId] ?: Int.MAX_VALUE
-            if (e.cost < currentMin) {
-                groupMap[e.posId] = e.cost
+        if (mAndroidDb != null) {
+            try {
+                val cursor = rawQueryAndroid(
+                    mAndroidDb!!,
+                    "SELECT pos_id, word_cost FROM reading_pos WHERE reading = ?",
+                    arrayOf(key)
+                )
+                if (cursor != null) {
+                    val moveToNextMethod = cursor.javaClass.methods.firstOrNull { it.name == "moveToNext" }
+                    val getIntMethod = cursor.javaClass.methods.firstOrNull { it.name == "getInt" }
+                    val closeMethod = cursor.javaClass.methods.firstOrNull { it.name == "close" }
+
+                    val list = ArrayList<ReadingPosGroup>()
+                    while ((moveToNextMethod?.invoke(cursor) as? Boolean) == true) {
+                        val posId = getIntMethod?.invoke(cursor, 0) as? Int ?: 0
+                        val minCost = getIntMethod?.invoke(cursor, 1) as? Int ?: 0
+                        list.add(ReadingPosGroup(posId, minCost))
+                    }
+                    closeMethod?.invoke(cursor)
+                    if (list.isNotEmpty()) return list
+                }
+            } catch (_: Throwable) {
             }
         }
-        val result = ArrayList<ReadingPosGroup>(groupMap.size)
-        for ((posId, minCost) in groupMap) {
-            result.add(ReadingPosGroup(posId, minCost))
+
+        // Desktop PC JVM Fallback using SQLite JDBC
+        val dbFile = File("output/system_dict.db").takeIf { it.exists() }
+            ?: File("$mFilesDirPath/system_dict.db").takeIf { it.exists() }
+            ?: File("app/src/main/assets/dictionary/system_dict.db").takeIf { it.exists() }
+        if (dbFile != null) {
+            try {
+                val url = "jdbc:sqlite:${dbFile.absolutePath}"
+                java.sql.DriverManager.getConnection(url).use { conn ->
+                    conn.prepareStatement("SELECT pos_id, word_cost FROM reading_pos WHERE reading = ?").use { pstmt ->
+                        pstmt.setString(1, key)
+                        pstmt.executeQuery().use { rs ->
+                            val list = ArrayList<ReadingPosGroup>()
+                            while (rs.next()) {
+                                list.add(ReadingPosGroup(rs.getInt(1), rs.getInt(2)))
+                            }
+                            if (list.isNotEmpty()) return list
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
-        return result
+        return emptyList()
     }
 
     fun getCandidateSurfaces(key: String?, posId: Int): List<String> {
-        val entries = getSystemDictEntries(key)
-        if (entries.isEmpty()) return emptyList()
+        if (key.isNullOrEmpty()) return emptyList()
 
-        val surfaces = ArrayList<String>()
-        for (e in entries) {
-            if (e.posId == posId && e.surface.isNotEmpty() && !surfaces.contains(e.surface)) {
-                surfaces.add(e.surface)
+        if (mAndroidDb != null) {
+            try {
+                val cursor = rawQueryAndroid(
+                    mAndroidDb!!,
+                    "SELECT surface FROM surface_candidates WHERE reading = ? AND pos_id = ? ORDER BY score DESC, surface ASC",
+                    arrayOf(key, posId.toString())
+                )
+                if (cursor != null) {
+                    val moveToNextMethod = cursor.javaClass.methods.firstOrNull { it.name == "moveToNext" }
+                    val getStringMethod = cursor.javaClass.methods.firstOrNull { it.name == "getString" }
+                    val closeMethod = cursor.javaClass.methods.firstOrNull { it.name == "close" }
+
+                    val list = ArrayList<String>()
+                    while ((moveToNextMethod?.invoke(cursor) as? Boolean) == true) {
+                        val surface = getStringMethod?.invoke(cursor, 0) as? String ?: ""
+                        if (surface.isNotEmpty() && !list.contains(surface)) {
+                            list.add(surface)
+                        }
+                    }
+                    closeMethod?.invoke(cursor)
+                    if (list.isNotEmpty()) return list
+                }
+            } catch (_: Throwable) {
             }
         }
-        return surfaces
+
+        // Desktop PC JVM Fallback using SQLite JDBC
+        val dbFile = File("output/system_dict.db").takeIf { it.exists() }
+            ?: File("$mFilesDirPath/system_dict.db").takeIf { it.exists() }
+            ?: File("app/src/main/assets/dictionary/system_dict.db").takeIf { it.exists() }
+        if (dbFile != null) {
+            try {
+                val url = "jdbc:sqlite:${dbFile.absolutePath}"
+                java.sql.DriverManager.getConnection(url).use { conn ->
+                    conn.prepareStatement(
+                        "SELECT surface FROM surface_candidates WHERE reading = ? AND pos_id = ? ORDER BY score DESC, surface ASC"
+                    ).use { pstmt ->
+                        pstmt.setString(1, key)
+                        pstmt.setInt(2, posId)
+                        pstmt.executeQuery().use { rs ->
+                            val list = ArrayList<String>()
+                            while (rs.next()) {
+                                val surface = rs.getString(1) ?: ""
+                                if (surface.isNotEmpty() && !list.contains(surface)) {
+                                    list.add(surface)
+                                }
+                            }
+                            if (list.isNotEmpty()) return list
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return emptyList()
     }
 
     fun getSystemDictWordEntries(key: String?): List<WordEntry> {
@@ -373,23 +439,29 @@ class SystemDictionary(val context: Any? = null) {
     fun findKeys(key: String?, limit: Int): List<String> {
         if (key.isNullOrEmpty()) return emptyList()
 
+        val upperBound = key.substring(0, key.length - 1) + (key[key.length - 1].code + 1).toChar()
+
         if (mAndroidDb != null) {
             try {
-                val list = ArrayList<String>()
-                val upperBound = key.substring(0, key.length - 1) + (key[key.length - 1].code + 1).toChar()
-                val rawQueryMethod = mAndroidDb!!.javaClass.getMethod("rawQuery", String::class.java, Array<String>::class.java)
-                val cursor = rawQueryMethod.invoke(mAndroidDb, "SELECT `key` FROM dictionary WHERE `key` >= ? AND `key` < ? ORDER BY `key` ASC", arrayOf(key, upperBound))
+                val cursor = rawQueryAndroid(
+                    mAndroidDb!!,
+                    "SELECT DISTINCT reading FROM reading_pos WHERE reading >= ? AND reading < ? ORDER BY reading ASC LIMIT ?",
+                    arrayOf(key, upperBound, limit.toString())
+                )
                 if (cursor != null) {
-                    val moveToNextMethod = cursor.javaClass.getMethod("moveToNext")
-                    val getStringMethod = cursor.javaClass.getMethod("getString", Int::class.javaPrimitiveType)
-                    while ((moveToNextMethod.invoke(cursor) as Boolean) && list.size < limit) {
-                        val str = getStringMethod.invoke(cursor, 0) as String
-                        if (RomajiConverter.isAlphabet(str[str.length - 1].code) && !RomajiConverter.isAlphabet(str[0].code)) {
+                    val moveToNextMethod = cursor.javaClass.methods.firstOrNull { it.name == "moveToFirst" }
+                    val getStringMethod = cursor.javaClass.methods.firstOrNull { it.name == "getString" }
+                    val closeMethod = cursor.javaClass.methods.firstOrNull { it.name == "close" }
+
+                    val list = ArrayList<String>()
+                    while ((moveToNextMethod?.invoke(cursor) as? Boolean) == true && list.size < limit) {
+                        val str = getStringMethod?.invoke(cursor, 0) as? String ?: ""
+                        if (str.isNotEmpty() && RomajiConverter.isAlphabet(str[str.length - 1].code) && !RomajiConverter.isAlphabet(str[0].code)) {
                             continue
                         }
                         list.add(str)
                     }
-                    cursor.javaClass.getMethod("close").invoke(cursor)
+                    closeMethod?.invoke(cursor)
                     return list
                 }
             } catch (_: Throwable) {
@@ -397,22 +469,22 @@ class SystemDictionary(val context: Any? = null) {
         }
 
         // Desktop PC JVM Fallback using SQLite JDBC
-        val dbFile = File("work/system_dict.db").takeIf { it.exists() }
+        val dbFile = File("output/system_dict.db").takeIf { it.exists() }
             ?: File("$mFilesDirPath/system_dict.db").takeIf { it.exists() }
             ?: File("app/src/main/assets/dictionary/system_dict.db").takeIf { it.exists() }
         if (dbFile != null) {
             try {
                 val list = ArrayList<String>()
-                val upperBound = key.substring(0, key.length - 1) + (key[key.length - 1].code + 1).toChar()
                 val url = "jdbc:sqlite:${dbFile.absolutePath}"
                 java.sql.DriverManager.getConnection(url).use { conn ->
-                    conn.prepareStatement("SELECT `key` FROM dictionary WHERE `key` >= ? AND `key` < ? ORDER BY `key` ASC").use { pstmt ->
+                    conn.prepareStatement("SELECT DISTINCT reading FROM reading_pos WHERE reading >= ? AND reading < ? ORDER BY reading ASC LIMIT ?").use { pstmt ->
                         pstmt.setString(1, key)
                         pstmt.setString(2, upperBound)
+                        pstmt.setInt(3, limit)
                         pstmt.executeQuery().use { rs ->
                             while (rs.next() && list.size < limit) {
-                                val str = rs.getString(1)
-                                if (RomajiConverter.isAlphabet(str[str.length - 1].code) && !RomajiConverter.isAlphabet(str[0].code)) {
+                                val str = rs.getString(1) ?: ""
+                                if (str.isNotEmpty() && RomajiConverter.isAlphabet(str[str.length - 1].code) && !RomajiConverter.isAlphabet(str[0].code)) {
                                     continue
                                 }
                                 list.add(str)
