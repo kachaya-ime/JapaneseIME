@@ -128,19 +128,55 @@ pub fn is_valid_numeral_token(surface: &str, reading_hira: &str) -> bool {
         && is_valid_reading(reading_hira)
 }
 
+pub fn is_emoji_surface(surface: &str) -> bool {
+    // 1. 全角1文字幅 (1 Em) を超える多重結合記号 (ZWJ \u{200D}、Keycap \u{20E3}、Tag 修飾子) を除外
+    let overflows_single_cell = surface.chars().any(|c| {
+        let code = c as u32;
+        (0xE0020..=0xE007F).contains(&code) || c == '\u{200D}' || c == '\u{20E3}'
+    });
+
+    if overflows_single_cell {
+        return false;
+    }
+
+    // 2. 本物のカラー絵文字・ピクトグラム領域 (U+1F000〜U+1FAFF)
+    // ※ ひらがな・カタカナ・漢字・テキスト記号領域 (U+2600〜U+9FFF) は含みません
+    surface.chars().any(|c| {
+        let code = c as u32;
+        (0x1F300..=0x1FAFF).contains(&code)
+            || (0x1F600..=0x1F64F).contains(&code)
+            || (0x1F680..=0x1F6FF).contains(&code)
+            || (0x1F1E6..=0x1F1FF).contains(&code)
+    })
+}
+
 pub fn word_entry_rejection_reason(
     surface: &str,
     reading_hira: &str,
     pos_tag: &str,
 ) -> Option<&'static str> {
-    if is_symbol_major(pos_tag) {
+    if pos_tag.starts_with("補助記号") {
+        if !is_emoji_surface(surface) {
+            return Some("補助記号の表記が絵文字以外のため除外");
+        }
         return None;
+    }
+    if is_symbol_major(pos_tag) {
+        if surface.chars().count() == 1 {
+            let ch = surface.chars().next().unwrap();
+            if is_kana_only_char(ch) && ch != 'ー' {
+                return Some("記号・補助記号の表記が1文字のひらがな・カタカナのため除外");
+            }
+        }
+        return None;
+    }
+    if pos_tag.starts_with("助詞") {
+        if !surface.chars().all(|c| (0x3041..=0x3096).contains(&(c as u32)) || c == 'ー') {
+            return Some("助詞の表記がひらがな以外を含むため除外");
+        }
     }
     let has_kata_or_long = surface.chars().any(is_katakana_or_long_mark);
     if has_kata_or_long {
-        if pos_tag.starts_with("助詞") {
-            return Some("助詞の表記にカタカナまたは長音記号を含む");
-        }
         if pos_tag.starts_with("助動詞") {
             return Some("助動詞の表記にカタカナまたは長音記号を含む");
         }
