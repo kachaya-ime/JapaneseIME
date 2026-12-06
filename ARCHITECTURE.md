@@ -8,7 +8,7 @@
 
 本プロジェクトは 2 つのサブプロジェクトで構成されています：
 * **`:app` (Android App)**: ソフトウェアキーボード UI (`InputView`, 各種キーボードビュー)、サービス (`InputService`)、入力・変換エンジン (`InputEngine`)、および辞書管理。
-* **`:tool` (Non-Android / 辞書ビルダー)**: MeCab/IPADIC 互換のシステム辞書バイナリや接続コストマトリクスをビルド・最適化するためのツール群。
+* **`:tool` (Non-Android / 辞書ビルダー)**: `corpus/` 内のテキストコーパスから生起コストを計算し、Sudachi 原典 `matrix.def`（2350 万ルール）を $158 \times 158$ に一括集約した連接マトリクスバイナリ（`pos_matrix.bin`）および SQLite 辞書（`system_dict.db.zip`）をビルド・最適化するための Rust ツール群 (`ponzu`)。
 
 ### 1.1 アーキテクチャとデザインパターン
 
@@ -59,10 +59,10 @@ Android 実機やエミュレータを起動せずに、`InputEngine` のロジ�
 
 ## 3. 変換エンジンと学習システム
 
-`JapaneseIME` は、統計的アプローチ（`ViterbiConversionEngine`）を `ConversionEngine` インターフェース経由で実装・利用しています。
+`JapaneseIME` は、2 段階（2-Stage）統計的アプローチ（`ViterbiConversionEngine`）を `ConversionEngine` インターフェース経由で実装・利用しています。
 
 ### 3.1 Viterbi 学習 (`CandidateLearner`)
-* **N-best (10〜50) Viterbi アライメント学習 (`CandidateLearner`)**:
+* **N-best Viterbi アライメント学習 (`CandidateLearner`)**:
   - ユーザーが候補を確定した際、`CandidateLearner` が Viterbi の分割パス（単語ノード群）を解析。
   - 単語・分節単位で品詞ID・コストおよび Bigram 遷移（`learnTransition`）を `LearningDictionary` / `PredictionDictionary` に学習。
 

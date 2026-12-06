@@ -50,6 +50,7 @@ tasks.register('runRustDictBuilder', Exec) {
     rustArgs.addAll(['--assets-dir', defaultAssetsDir])
     rustArgs.addAll(['--download-dir', "${rootDir}/downloads"])
     rustArgs.addAll(['--cache-dir', "${rootDir}/cache"])
+    rustArgs.addAll(['--corpus-dir', "${rootDir}/corpus"])
 
     if (project.hasProperty('count')) {
         rustArgs.addAll(['-c', project.property('count').toString()])

@@ -36,6 +36,8 @@ google-services.json
 /data/*
 !/data/prepare.bat
 /.artifacts/
+/corpus/*
+!/corpus/.gitkeep
 
 # Rust / Cargo
 /target/

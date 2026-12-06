@@ -278,43 +278,7 @@ pub struct LeftIdPosTable {
     pub id_to_pos: HashMap<i32, String>,
 }
 
-pub fn open_http_reader(
-    url: &str,
-    user_agent: &str,
-) -> Result<Box<dyn Read + Send>, Box<dyn std::error::Error + Send + Sync>> {
-    let resp = ureq::get(url).header("User-Agent", user_agent).call()?;
-    Ok(Box::new(resp.into_body().into_reader()))
-}
-
-pub fn download_file(
-    url: &str,
-    target: &Path,
-    user_agent: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = target.with_extension("part");
-    let res = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut reader = open_http_reader(url, user_agent)?;
-        let mut file = File::create(&tmp)?;
-        io::copy(&mut reader, &mut file)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            fs::rename(&tmp, target)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
-/// unidic-mecab-2.1.2_src.zip をダウンロードし、left-id.def を展開して返す
+/// left-id.def の存在を確認し、パスを返す
 pub fn ensure_left_id_def(
     download_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
@@ -327,12 +291,10 @@ pub fn ensure_left_id_def(
     }
 
     if !zip_path.is_file() || fs::metadata(&zip_path)?.len() == 0 {
-        println!(
-            "Downloading UniDic POS definition archive: {} -> {}",
-            UNIDIC_SRC_URL,
-            zip_path.display()
-        );
-        download_file(UNIDIC_SRC_URL, &zip_path, "Mozilla/5.0 (PonzuIME/1.0)")?;
+        return Err(format!(
+            "品詞定義ファイル left-id.def または {} が見つかりません。downloads/ ディレクトリに配置してください。",
+            UNIDIC_ZIP_NAME
+        ).into());
     }
 
     println!(

@@ -16,9 +16,9 @@ use sudachi::dic::subset::InfoSubset;
 use sudachi::prelude::*;
 
 use crate::pos_rules::{
-    CC100_JA_URL, LeftIdPosTable, download_file, ensure_left_id_def, format_commas, get_inflected_pos,
+    LeftIdPosTable, ensure_left_id_def, format_commas, get_inflected_pos,
     is_discarded_pos, is_symbol_major, is_valid_numeral_token, is_valid_token, kata_to_hira,
-    load_left_id_pos_table, open_http_reader, split_sentences, word_entry_rejection_reason,
+    load_left_id_pos_table, split_sentences, word_entry_rejection_reason,
 };
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
@@ -65,6 +65,10 @@ pub struct BuildDictionaryArgs {
     #[arg(long = "wiki-count", default_value_t = 10_000)]
     pub wiki_count: usize,
 
+    /// コーパスプレーンテキスト格納ディレクトリ
+    #[arg(long = "corpus-dir", default_value = "corpus")]
+    pub corpus_dir: PathBuf,
+
     /// アセット配備先ディレクトリ
     #[arg(long = "assets-dir", default_value = "app/src/main/assets/dictionary")]
     pub assets_dir: PathBuf,
@@ -106,8 +110,6 @@ pub struct ImeDbStats {
 #[derive(Default)]
 struct BatchCounts {
     words: HashMap<(String, String, i32), i64>,
-    pos_trans: HashMap<(i32, i32), i64>,
-    pos_examples: HashMap<(i32, i32, String, String), i64>,
     word_trans: HashMap<(String, String, i32, String, String, i32), i64>,
     rejected_entries: HashMap<(String, String, String, String), i64>,
 }
@@ -116,12 +118,6 @@ impl BatchCounts {
     fn merge_from(&mut self, other: BatchCounts) {
         for (k, v) in other.words {
             *self.words.entry(k).or_insert(0) += v;
-        }
-        for (k, v) in other.pos_trans {
-            *self.pos_trans.entry(k).or_insert(0) += v;
-        }
-        for (k, v) in other.pos_examples {
-            *self.pos_examples.entry(k).or_insert(0) += v;
         }
         for (k, v) in other.word_trans {
             *self.word_trans.entry(k).or_insert(0) += v;
@@ -133,8 +129,6 @@ impl BatchCounts {
 
     fn clear(&mut self) {
         self.words.clear();
-        self.pos_trans.clear();
-        self.pos_examples.clear();
         self.word_trans.clear();
         self.rejected_entries.clear();
     }
@@ -209,62 +203,9 @@ pub fn resolve_sudachi_dict_path(
         return Ok(py_dic);
     }
 
-    fs::create_dir_all(download_dir)?;
-    let target_dic = download_dir.join(format!("system_{normalized}.dic"));
-    let zip_path = download_dir.join(format!("sudachi-dictionary-latest-{normalized}.zip"));
-    let urls = [
-        format!(
-            "http://sudachi.s3-website-ap-northeast-1.amazonaws.com/sudachidict/v1/sudachi-dictionary-latest-{normalized}.zip"
-        ),
-        format!(
-            "http://sudachi.s3-website-ap-northeast-1.amazonaws.com/sudachidict/sudachi-dictionary-latest-{normalized}.zip"
-        ),
-    ];
-
-    if !zip_path.is_file() || fs::metadata(&zip_path)?.len() == 0 {
-        let mut last_err: Option<DynError> = None;
-        for url in &urls {
-            println!("Downloading Sudachi Dictionary: {} -> {}", url, zip_path.display());
-            match download_file(url, &zip_path, "Mozilla/5.0 (PonzuIME/1.0)") {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if let Some(err) = last_err {
-            return Err(format!(
-                "Sudachi辞書のダウンロードに失敗しました。--dict-path で system_{normalized}.dic を指定してください: {err}"
-            )
-            .into());
-        }
-    }
-
-    println!(
-        "{} から辞書バイナリを展開中 -> {}",
-        zip_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sudachi.zip"),
-        target_dic.display()
-    );
-    let zip_file = File::open(&zip_path)?;
-    let mut archive = zip::ZipArchive::new(zip_file)?;
-    let mut found = false;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        if entry.name()?.ends_with(".dic") {
-            let mut out = File::create(&target_dic)?;
-            io::copy(&mut entry, &mut out)?;
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        return Err(format!("{} 内に .dic ファイルが見つかりません", zip_path.display()).into());
-    }
-    Ok(target_dic)
+    Err(format!(
+        "Sudachi辞書バイナリ (system_{normalized}.dic) が見つかりません。downloads/ ディレクトリに配置するか、--dict-path で指定してください。"
+    ).into())
 }
 
 fn process_sentence_tokens(
@@ -282,11 +223,6 @@ fn process_sentence_tokens(
         for pair in chain.windows(2) {
             let (s1, r1, pid1) = &pair[0];
             let (s2, r2, pid2) = &pair[1];
-            *counts.pos_trans.entry((*pid1, *pid2)).or_insert(0) += 1;
-            *counts
-                .pos_examples
-                .entry((*pid1, *pid2, s1.clone(), s2.clone()))
-                .or_insert(0) += 1;
             *counts
                 .word_trans
                 .entry((
@@ -408,11 +344,6 @@ fn process_paragraph_slice(
                 for pair in valid_chain.windows(2) {
                     let (s1, r1, pid1) = &pair[0];
                     let (s2, r2, pid2) = &pair[1];
-                    *counts.pos_trans.entry((*pid1, *pid2)).or_insert(0) += 1;
-                    *counts
-                        .pos_examples
-                        .entry((*pid1, *pid2, s1.clone(), s2.clone()))
-                        .or_insert(0) += 1;
                     *counts
                         .word_trans
                         .entry((
@@ -425,10 +356,6 @@ fn process_paragraph_slice(
                         ))
                         .or_insert(0) += 1;
                 }
-            }
-            if let (Some(first_pos), Some(last_pos)) = (sentence_first_pos, sentence_last_pos) {
-                *counts.pos_trans.entry((0, first_pos)).or_insert(0) += 1;
-                *counts.pos_trans.entry((last_pos, 0)).or_insert(0) += 1;
             }
         }
     }
@@ -526,26 +453,6 @@ fn flush_to_sqlite(conn: &mut Connection, counts: &mut BatchCounts) -> Result<()
         )?;
         for ((r, s, pid), cnt) in &counts.words {
             stmt.execute(params![r, s, pid, cnt])?;
-        }
-    }
-
-    if !counts.pos_trans.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO pos_transitions (p1, p2, count) VALUES (?1, ?2, ?3)
-             ON CONFLICT(p1, p2) DO UPDATE SET count = count + excluded.count;",
-        )?;
-        for ((p1, p2), cnt) in &counts.pos_trans {
-            stmt.execute(params![p1, p2, cnt])?;
-        }
-    }
-
-    if !counts.pos_examples.is_empty() {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO pos_examples (p1, p2, w1, w2, count) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(p1, p2, w1, w2) DO UPDATE SET count = count + excluded.count;",
-        )?;
-        for ((p1, p2, w1, w2), cnt) in &counts.pos_examples {
-            stmt.execute(params![p1, p2, w1, w2, cnt])?;
         }
     }
 
@@ -1129,60 +1036,7 @@ where
         }
         emit_if_ready(&mut accumulated, &mut total_yielded, &mut on_batch, true)?;
     } else {
-        println!("  Corpus Source: Web Streaming ({CC100_JA_URL})");
-        let http_reader = open_http_reader(CC100_JA_URL, "Mozilla/5.0 (CC100Batch/1.0)")?;
-        let xz_reader = XzReader::new(BufReader::with_capacity(1024 * 1024, http_reader), true);
-        let mut reader = BufReader::with_capacity(1024 * 1024, xz_reader);
-        let mut current_lines: Vec<String> = Vec::new();
-        let mut cached_paragraphs: Vec<String> = Vec::new();
-        let mut line_buf: Vec<u8> = Vec::new();
-
-        while total_yielded < target_count {
-            line_buf.clear();
-            let n = reader.read_until(b'\n', &mut line_buf)?;
-            if n == 0 {
-                break;
-            }
-            let line = String::from_utf8_lossy(&line_buf);
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                if !current_lines.is_empty() {
-                    let p_clean = current_lines.join("\n").trim().to_string();
-                    current_lines.clear();
-                    if p_clean.chars().count() >= 20 {
-                        accumulated.push(p_clean);
-                        let remaining = target_count - total_yielded;
-                        if accumulated.len() >= batch_size.min(remaining) {
-                            let take_n = remaining.min(accumulated.len());
-                            let batch: Vec<String> = accumulated.drain(..take_n).collect();
-                            cached_paragraphs.extend(batch.iter().cloned());
-                            total_yielded += batch.len();
-                            on_batch(batch)?;
-                        }
-                    }
-                }
-            } else {
-                current_lines.push(trimmed.to_string());
-            }
-        }
-        if !current_lines.is_empty() && total_yielded < target_count {
-            let p_clean = current_lines.join("\n").trim().to_string();
-            if p_clean.chars().count() >= 20 {
-                accumulated.push(p_clean);
-            }
-        }
-        if !accumulated.is_empty() && total_yielded < target_count {
-            let take_n = (target_count - total_yielded).min(accumulated.len());
-            let batch: Vec<String> = accumulated.drain(..take_n).collect();
-            cached_paragraphs.extend(batch.iter().cloned());
-            on_batch(batch)?;
-        }
-        if !cached_paragraphs.is_empty() {
-            if let Some(parent) = cache_file.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(cache_file, cached_paragraphs.join("\n\n"))?;
-        }
+        return Err("corpus/ ディレクトリ内にテキストファイルが見つかりません。corpus/ フォルダへテキストファイルを配置してください。".into());
     }
 
     Ok(())
